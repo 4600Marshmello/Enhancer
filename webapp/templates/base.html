@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1020">
+  <title>{% block title %}Image Enhancer{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Image Enhancer</a>
+    <nav class="topnav">
+      {% if user %}
+        <span class="who">{{ user.first_name }}</span>
+        <a href="/auth/logout">Log out</a>
+      {% elif bot_username %}
+        <a href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">Telegram bot</a>
+      {% endif %}
+    </nav>
+  </header>
+
+  <main class="wrap">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="foot">
+    <p>Free limit: {{ daily_limit }} images per day · Max upload: {{ max_image_mb }} MB</p>
+  </footer>
+
+  <script src="/static/js/app.js" defer></script>
+</body>
+</html>
