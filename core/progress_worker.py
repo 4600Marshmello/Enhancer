@@ -1,19 +1,11 @@
 """
 Isolated Telegram image enhancement worker.
 
-Executed with:
-
+Usage:
     python -m core.progress_worker INPUT OUTPUT MODE
 
-JSON events are written to stdout.
-Diagnostic logging is written to stderr.
-
-The parent process owns:
-- Telegram communication
-- Database writes
-- Deadlines
-- Process termination
-- Temporary-file cleanup
+JSON progress events are written to stdout.
+Diagnostic logs are written to stderr.
 """
 
 from __future__ import annotations
@@ -29,18 +21,18 @@ import time
 from pathlib import Path
 
 
-log = logging.getLogger("enhancement-worker")
+log = logging.getLogger(
+    "enhancement-worker"
+)
 
 
 def emit(event: str, **fields) -> None:
-    payload = {
-        "event": event,
-        **fields,
-    }
-
     print(
         json.dumps(
-            payload,
+            {
+                "event": event,
+                **fields,
+            },
             ensure_ascii=False,
             default=str,
         ),
@@ -54,7 +46,6 @@ class TileReporter:
         self.total = 0
 
         self.started = time.monotonic()
-
         self.last_report = 0.0
 
     def configure(
@@ -69,6 +60,7 @@ class TileReporter:
         )
 
         self.completed = 0
+
         self.started = time.monotonic()
 
         emit(
@@ -102,6 +94,38 @@ class TileReporter:
             ),
         )
 
+    def studio_event(
+        self,
+        event: str,
+        **fields,
+    ) -> None:
+        if event == "tiles":
+            completed = int(
+                fields.get("completed", 0)
+            )
+
+            total = int(
+                fields.get("total", 0)
+            )
+
+            now = time.monotonic()
+
+            if (
+                completed not in (0, 1, total)
+                and now - self.last_report < 0.50
+            ):
+                return
+
+            self.last_report = now
+
+            self.completed = completed
+            self.total = total
+
+        emit(
+            event,
+            **fields,
+        )
+
 
 def install_natural_reporting(
     reporter: TileReporter,
@@ -120,9 +144,9 @@ def install_natural_reporting(
         height, width = image.shape[:2]
 
         reporter.configure(
-            width=width,
-            height=height,
-            tile_size=natural._tile_size(),
+            width,
+            height,
+            natural._tile_size(),
         )
 
         result = original_enhance(
@@ -150,6 +174,7 @@ def install_natural_reporting(
         return result
 
     natural.enhance = tracked_enhance
+
     natural._process_tile = tracked_tile
 
 
@@ -172,9 +197,9 @@ def install_neural_reporting(
         height, width = image.shape[:2]
 
         reporter.configure(
-            width=width,
-            height=height,
-            tile_size=sr.TILE_SIZE,
+            width,
+            height,
+            sr.TILE_SIZE,
         )
 
         return original_reconstruct(
@@ -230,13 +255,9 @@ async def run(
             "Unknown enhancement mode."
         )
 
-    expected_suffix = output_suffix(
-        mode
-    )
-
     if (
         Path(output_path).suffix.lower()
-        != expected_suffix
+        != output_suffix(mode)
     ):
         raise EnhanceError(
             "Invalid enhancement output format."
@@ -272,30 +293,68 @@ async def run(
 
     reporter = TileReporter()
 
-    if mode in ("4k", "8k"):
+    if mode == "4k":
+        from core import studio4k
+
+        studio4k.set_progress_callback(
+            reporter.studio_event
+        )
+
+    elif mode == "8k":
         install_neural_reporting(
             reporter
         )
+
     else:
         install_natural_reporting(
             reporter
         )
 
-    result = await get_engine().enhance(
-        input_path,
-        output_path,
-        mode,
-    )
+    try:
+        result = await get_engine().enhance(
+            input_path,
+            output_path,
+            mode,
+        )
 
-    path = Path(result.output_path)
+    finally:
+        if mode == "4k":
+            from core import studio4k
+
+            studio4k.set_progress_callback(
+                None
+            )
+
+    path = Path(
+        result.output_path
+    )
 
     if (
         not path.is_file()
         or path.stat().st_size <= 0
     ):
         raise EnhanceError(
-            "The enhancement produced an empty output file."
+            "The enhancement produced no valid output."
         )
+
+    if mode == "4k":
+        if (
+            max(
+                result.width,
+                result.height,
+            ) != 3840
+        ):
+            raise EnhanceError(
+                "The 4K output dimensions are incorrect."
+            )
+
+        if not result.extras.get(
+            "quality_verified",
+            False,
+        ):
+            raise EnhanceError(
+                "The 4K result was not verified."
+            )
 
     emit(
         "result",
@@ -335,16 +394,12 @@ def main() -> int:
 
         return 2
 
-    input_path = sys.argv[1]
-    output_path = sys.argv[2]
-    mode = sys.argv[3]
-
     try:
         return asyncio.run(
             run(
-                input_path,
-                output_path,
-                mode,
+                sys.argv[1],
+                sys.argv[2],
+                sys.argv[3],
             )
         )
 
@@ -356,8 +411,8 @@ def main() -> int:
         emit(
             "error",
             message=(
-                "The server does not have enough memory "
-                "to process this image."
+                "Insufficient memory for a verified "
+                "full-resolution photograph."
             ),
         )
 
@@ -372,10 +427,11 @@ def main() -> int:
 
         if isinstance(exc, EnhanceError):
             message = str(exc)
+
         else:
             message = (
                 "The image processing engine failed. "
-                "Please try another image or mode."
+                "Please try another photograph or mode."
             )
 
         emit(
@@ -387,6 +443,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(
-        main()
-    )
+    raise SystemExit(main())
