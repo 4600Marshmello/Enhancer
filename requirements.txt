@@ -1,0 +1,41 @@
+# --- web ---
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+jinja2==3.1.4
+python-multipart==0.0.9
+itsdangerous==2.2.0
+
+# --- telegram ---
+pyrogram==2.0.106
+TgCrypto==1.2.5
+
+# --- storage ---
+motor==3.4.0
+pymongo==4.7.2
+
+# --- imaging (always installed, CPU only) ---
+Pillow==10.3.0
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+psutil==5.9.8
+
+# --- misc ---
+python-dotenv==1.0.1
+
+# ---------------------------------------------------------------------------
+# OPTIONAL local model stack (only for ENGINE=auto / ENGINE=realesrgan).
+# Install CPU wheels for torch first, then the rest:
+#
+#   pip install torch==2.3.1 torchvision==0.18.1 \
+#       --index-url https://download.pytorch.org/whl/cpu
+#   pip install realesrgan==0.3.0 basicsr==1.4.2 gfpgan==1.3.5 facexlib==0.3.0
+#   sed -i 's/functional_tensor/functional/' \
+#       $(python -c "import basicsr,os;print(os.path.dirname(basicsr.__file__))")/data/degradations.py
+#
+# torch        ~200 MB wheel (CPU), ~+400 MB RSS at runtime
+# realesrgan   ~5 MB   upscaler wrapper + archs
+# basicsr      ~3 MB   RRDBNet / SRVGGNetCompact
+# gfpgan       face restoration (optional)
+# facexlib     GFPGAN face detection/parsing helper (downloads ~100 MB weights)
+#
+# Skip everything above and set ENGINE=opencv for 512 MB instances.
