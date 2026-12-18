@@ -1,0 +1,312 @@
+# syntax=docker/dockerfile:1
+
+ARG BASE_IMAGE=enhancer-base:local
+
+FROM ${BASE_IMAGE}
+
+USER root
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2
+
+# ----------------------------------------------------------
+# Install CPU PyTorch for isolated x4plus inference.
+# ----------------------------------------------------------
+
+RUN python -m pip install \
+        --no-cache-dir \
+        torch==2.6.0 \
+        --index-url https://download.pytorch.org/whl/cpu
+
+# ----------------------------------------------------------
+# Download the official Real-ESRGAN x4plus checkpoint.
+# ----------------------------------------------------------
+
+RUN mkdir -p /app/sr_weights \
+    && curl -fL \
+        --retry 5 \
+        --retry-delay 4 \
+        --connect-timeout 30 \
+        --max-time 600 \
+        https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth \
+        -o /app/sr_weights/RealESRGAN_x4plus.pth
+
+# ----------------------------------------------------------
+# Studio 4K defaults.
+# ----------------------------------------------------------
+
+ENV STUDIO_NEURAL=1 \
+    STUDIO_MODEL_PATH=/app/sr_weights/RealESRGAN_x4plus.pth \
+    STUDIO_DEVICE=cpu \
+    STUDIO_CPU_THREADS=2 \
+    STUDIO_TILE_SIZE=128 \
+    STUDIO_TILE_OVERLAP=24 \
+    STUDIO_TILE_PADDING=24 \
+    STUDIO_MEMORY_MB=2048 \
+    STUDIO_MODEL_MEMORY_MB=1200 \
+    STUDIO_MODEL_MIN_MB=850 \
+    STUDIO_MODEL_TIMEOUT=3000 \
+    STUDIO_MAX_SOURCE_PIXELS=8000000 \
+    STUDIO_STRIP_HEIGHT=48 \
+    STUDIO_DETAIL=1.0 \
+    STUDIO_GRAIN=0.42 \
+    JOB_TIMEOUT_4K_SECONDS=3600 \
+    WORKERS=1
+
+# ----------------------------------------------------------
+# Verify all required source files.
+# ----------------------------------------------------------
+
+RUN python - <<'PY'
+from pathlib import Path
+
+required = [
+    "core/detail_engine.py",
+    "core/legacy_detail_engine.py",
+    "core/super_resolution.py",
+    "core/studio_model.py",
+    "core/studio4k.py",
+    "core/studio_quality.py",
+    "core/progress_worker.py",
+    "sr_weights/RealESRGAN_x4plus.pth",
+]
+
+for name in required:
+    path = Path(name)
+
+    if not path.is_file():
+        raise RuntimeError(
+            f"Missing required file: {name}"
+        )
+
+    if path.stat().st_size == 0:
+        raise RuntimeError(
+            f"Empty required file: {name}"
+        )
+
+    print("VERIFIED:", name)
+
+checkpoint = Path(
+    "sr_weights/RealESRGAN_x4plus.pth"
+)
+
+if checkpoint.stat().st_size < 50_000_000:
+    raise RuntimeError(
+        "Incomplete x4plus checkpoint."
+    )
+PY
+
+# ----------------------------------------------------------
+# Verify Python syntax.
+# ----------------------------------------------------------
+
+RUN python -m compileall -q \
+    /app/core \
+    /app/handlers \
+    /app/plugins \
+    /app/webapp
+
+# ----------------------------------------------------------
+# Verify actual x4plus architecture and checkpoint.
+# ----------------------------------------------------------
+
+RUN python - <<'PY'
+import numpy as np
+
+from core.studio_model import (
+    load_model,
+    predict,
+)
+
+torch, model, device = load_model()
+
+sample = np.full(
+    (24, 32, 3),
+    125,
+    dtype=np.uint8,
+)
+
+result = predict(
+    sample,
+    torch,
+    model,
+    device,
+)
+
+if result.shape != (96, 128):
+    raise RuntimeError(
+        f"Unexpected model output shape: {result.shape}"
+    )
+
+if not np.isfinite(result).all():
+    raise RuntimeError(
+        "The model produced non-finite values."
+    )
+
+parameters = sum(
+    value.numel()
+    for value in model.parameters()
+)
+
+print(
+    "Real-ESRGAN x4plus model verified."
+)
+
+print(
+    "Parameters:",
+    parameters,
+)
+
+print(
+    "Prediction:",
+    result.shape,
+)
+PY
+
+# ----------------------------------------------------------
+# Verify dispatcher and colour-management support.
+# ----------------------------------------------------------
+
+RUN python - <<'PY'
+from core.detail_engine import (
+    DetailEngine,
+    output_suffix,
+)
+
+from core.studio4k import (
+    dimensions,
+    srgb_profile,
+)
+
+from core.base import MODES
+
+assert dimensions(1200, 1500) == (
+    3072,
+    3840,
+)
+
+assert dimensions(1500, 1200) == (
+    3840,
+    3072,
+)
+
+assert dimensions(1207, 1527) == (
+    3035,
+    3840,
+)
+
+assert dimensions(1600, 1600) == (
+    3840,
+    3840,
+)
+
+assert DetailEngine._dimensions(
+    1200,
+    1500,
+    "4k",
+) == (
+    3072,
+    3840,
+)
+
+assert output_suffix("4k") == ".jpg"
+
+assert output_suffix("8k") == ".jpg"
+
+for mode in MODES:
+    if mode not in ("4k", "8k"):
+        assert output_suffix(mode) == ".png"
+
+assert len(srgb_profile()) > 100
+
+print("Studio dispatcher verified.")
+print("sRGB profile verified.")
+PY
+
+# ----------------------------------------------------------
+# Verify final JPEG codec.
+# ----------------------------------------------------------
+
+RUN python - <<'PY'
+import tempfile
+
+import numpy as np
+
+from PIL import Image
+
+from core.studio4k import (
+    save_candidate,
+    verify_file,
+    srgb_profile,
+)
+
+profile = srgb_profile()
+
+sample = np.full(
+    (128, 3840, 3),
+    140,
+    dtype=np.uint8,
+)
+
+with tempfile.TemporaryDirectory() as directory:
+    path = directory + "/test.jpg"
+
+    save_candidate(
+        sample,
+        path,
+        Image.Exif(),
+        (72, 72),
+        profile,
+    )
+
+    decoded = verify_file(
+        path,
+        3840,
+        128,
+        profile,
+    )
+
+    assert decoded.shape == (
+        128,
+        3840,
+        3,
+    )
+
+print("JPEG Q98 4:4:4 sRGB verification passed.")
+PY
+
+# ----------------------------------------------------------
+# Runtime permissions.
+# ----------------------------------------------------------
+
+RUN mkdir -p \
+        /tmp/imageenhancer \
+        /app/models \
+    && chown -R appuser:appuser \
+        /tmp/imageenhancer \
+        /app/models \
+    && chmod -R a+rX \
+        /app/sr_weights
+
+USER appuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s \
+    --timeout=5s \
+    --start-period=60s \
+    --retries=3 \
+    CMD curl -fsS \
+        "http://127.0.0.1:${PORT}/health" \
+        || exit 1
+
+CMD ["python", "bot.py"]
