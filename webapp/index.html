@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Image Enhancer — restore real detail{% endblock %}
+
+{% block content %}
+<section class="hero">
+  <h1>Restore real detail.</h1>
+  <p>Send a photo — Auto detects the image type and runs the matching pipeline on this server.</p>
+</section>
+
+{% if auth_failed %}
+<div class="alert">Telegram login failed. Please try again.</div>
+{% elif auth_ok %}
+<div class="alert ok">Logged in — your website usage now counts toward the bot limit.</div>
+{% endif %}
+
+<form id="upload-form" class="card" novalidate>
+  <div id="drop" class="drop">
+    <input id="file" name="file" type="file" accept="image/*" hidden>
+    <div class="drop-inner">
+      <p class="drop-title">Drag &amp; drop an image here</p>
+      <p class="drop-sub">
+        or <button type="button" id="browse" class="link">browse files</button>
+        · max {{ max_image_mb }} MB
+      </p>
+    </div>
+    <img id="preview" class="preview" alt="Selected image preview" hidden>
+  </div>
+
+  <fieldset class="modes">
+    <legend>Mode</legend>
+    {% for m in modes %}
+    <label class="mode">
+      <input type="radio" name="mode" value="{{ m }}" {% if loop.first %}checked{% endif %}>
+      <span>{{ labels[m] }}</span>
+    </label>
+    {% endfor %}
+  </fieldset>
+  <p class="mode-hint">Auto detects portrait, jewellery, old photo, compressed JPEG,
+    low light, landscape, text or anime and picks the best pipeline.</p>
+
+  <button id="submit" class="btn" type="submit" disabled>Enhance image</button>
+  <div id="progress" class="progress" hidden><div class="bar" id="bar"></div></div>
+  <p class="note">Remaining today: <b>{{ daily_limit }}</b>{% if not user %} · <span class="muted">anonymous session</span>{% endif %}</p>
+  <p id="error" class="alert" hidden></p>
+</form>
+
+<section class="tg">
+  {% if bot_username and base_url %}
+    <p>Log in with Telegram to share the same daily limit as the bot.</p>
+    <script async src="https://telegram.org/js/telegram-widget.js?22"
+            data-telegram-login="{{ bot_username }}"
+            data-size="medium"
+            data-radius="8"
+            data-auth-url="{{ base_url }}/auth/telegram"></script>
+  {% else %}
+    <p class="muted">Telegram login is not configured on this instance.</p>
+  {% endif %}
+  <p class="muted small">Engine: {{ engine }} · Profile: {{ profile }} · all processing is local</p>
+</section>
+{% endblock %}

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Result — Image Enhancer{% endblock %}
+
+{% block content %}
+<section class="hero small">
+  <h1>{{ mode_label }} · {{ type_label }}</h1>
+  <div class="meta">
+    <span>{{ resolution }}</span>
+    <span>{{ file_size }}</span>
+    {% if elapsed %}<span>{{ "%.1f"|format(elapsed) }} s</span>{% endif %}
+    {% if engine %}<span>{{ engine }}</span>{% endif %}
+  </div>
+  {% if note %}<p class="note">{{ note }}</p>{% endif %}
+</section>
+
+{% if has_original %}
+<div class="compare" id="compare">
+  <img class="compare-after" src="/api/result/{{ job_id }}" alt="Enhanced image">
+  <div class="compare-before-wrap" id="before-wrap">
+    <img class="compare-before" src="/api/result/{{ job_id }}?original=1" alt="Original image">
+  </div>
+  <div class="compare-divider" id="divider"></div>
+  <input id="slider" class="compare-slider" type="range" min="0" max="100" value="50"
+         aria-label="Before and after comparison">
+</div>
+<p class="note muted">Drag the slider to compare. The file is deleted after a while.</p>
+{% else %}
+<img class="single" src="/api/result/{{ job_id }}" alt="Enhanced image">
+{% endif %}
+
+<div class="actions">
+  <a class="btn" href="/api/result/{{ job_id }}" download="enhanced.png">Download full resolution</a>
+  <a class="btn ghost" href="/">Enhance another image</a>
+</div>
+{% endblock %}
