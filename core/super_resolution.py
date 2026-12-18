@@ -1,17 +1,20 @@
 """
-Resource-aware photographic super-resolution.
+Photographic neural super-resolution.
 
-Processing:
-- ONNX Runtime CPU inference when available
-- Overlapping native-resolution neural tiles
-- Original luminance and chroma reference
-- OpenCV NLM luminance fallback
-- Two-step Lanczos fallback
-- Regional frequency separation
-- Conservative highlight and edge protection
-- Optional aligned GFPGAN ONNX face restoration
-- Original/reference/output quality measurements
-- Single-generation JPEG encoding
+Pipeline
+--------
+1. Native-resolution JPEG deblocking.
+2. Real-ESRGAN General x4v3 ONNX inference.
+3. Globally aligned tiled reconstruction.
+4. Frequency-separated luminance reconstruction.
+5. Skin-aware texture preservation.
+6. Local halo suppression.
+7. Lanczos-relative structural sharpness verification.
+8. Restrained monochromatic grain.
+9. Fixed-quality JPEG 4:4:4 export.
+
+The neural network is mandatory for high-resolution processing.
+There is no silent interpolation-only fallback.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ import gc
 import logging
 import math
 import os
-import time
+import threading
 
 from pathlib import Path
 
@@ -35,31 +38,32 @@ from core.base import EnhanceError
 
 log = logging.getLogger(__name__)
 
-MIB = 1024 * 1024
 
+# ============================================================
+# Configuration
+# ============================================================
 
-def _int(name: str, default: int) -> int:
+def _integer(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, str(default)))
-    except (ValueError, TypeError):
+    except (TypeError, ValueError):
         return default
 
 
-def _float(name: str, default: float) -> float:
+def _floating(name: str, default: float) -> float:
     try:
-        return float(os.getenv(name, str(default)))
-    except (ValueError, TypeError):
+        value = float(os.getenv(name, str(default)))
+
+        if not math.isfinite(value):
+            return default
+
+        return value
+
+    except (TypeError, ValueError):
         return default
 
 
-ENGINE = os.getenv(
-    "SR_ENGINE",
-    "auto",
-).strip().lower()
-
-if ENGINE not in ("auto", "onnx", "opencv"):
-    ENGINE = "auto"
-
+ENGINE = "onnx"
 
 MODEL_PATH = Path(
     os.getenv(
@@ -68,127 +72,124 @@ MODEL_PATH = Path(
     )
 )
 
-FACE_MODEL_PATH = Path(
-    os.getenv(
-        "SR_FACE_MODEL",
-        "/app/sr_weights/gfpgan.onnx",
-    )
+CPU_THREADS = max(
+    1,
+    min(8, _integer("SR_CPU_THREADS", 1)),
 )
-
-YUNET_PATH = Path(
-    os.getenv(
-        "SR_FACE_DETECTOR",
-        "/app/sr_weights/yunet.onnx",
-    )
-)
-
-FACE_MODE = os.getenv(
-    "SR_FACE_RESTORE",
-    "auto",
-).strip().lower()
 
 TILE_SIZE = max(
-    32,
-    min(192, _int("SR_TILE_SIZE", 80)),
+    48,
+    min(192, _integer("SR_TILE_SIZE", 80)),
 )
 
+# 34 convolution layers require sufficient surrounding context.
 TILE_PADDING = max(
-    36,
-    min(64, _int("SR_TILE_PADDING", 40)),
+    40,
+    min(80, _integer("SR_TILE_PADDING", 40)),
 )
 
-TILE_BLEND = max(
-    2,
-    min(12, _int("SR_TILE_BLEND", 6)),
+MAX_INPUT_PIXELS = max(
+    1_000_000,
+    _integer("SR_MAX_NATIVE_PIXELS", 8_000_000),
 )
 
-JPEG_QUALITY = max(
-    95,
-    min(100, _int("SR_JPEG_QUALITY", 96)),
+MAX_NATIVE_PIXELS = MAX_INPUT_PIXELS
+
+MAX_OUTPUT_PIXELS = max(
+    1_000_000,
+    _integer("SR_MAX_OUTPUT_PIXELS", 15_000_000),
 )
 
+MEMORY_LIMIT_MB = max(
+    256,
+    _integer("SR_MEMORY_LIMIT_MB", 512),
+)
+
+# Fixed export specification.
+JPEG_QUALITY = 97
+
+JPEG_SUBSAMPLING = 0
+
+# Independent of legacy SR_DETAIL_STRENGTH values.
 DETAIL_STRENGTH = float(
     np.clip(
-        _float("SR_DETAIL_STRENGTH", 0.60),
-        0.20,
-        1.00,
+        _floating("SR_RECONSTRUCTION_STRENGTH", 0.90),
+        0.40,
+        1.30,
     )
 )
 
 GRAIN = float(
     np.clip(
-        _float("SR_GRAIN", 0.22),
+        _floating("SR_FINE_GRAIN", 0.58),
         0.0,
-        0.60,
+        1.25,
     )
 )
 
-CPU_THREADS = max(
-    1,
-    min(4, _int("SR_CPU_THREADS", 1)),
+STRIP_HEIGHT = max(
+    32,
+    min(128, _integer("SR_STRIP_HEIGHT", 64)),
 )
 
-MEMORY_LIMIT_MB = max(
-    256,
-    _int("SR_MEMORY_LIMIT_MB", 512),
-)
+STRIP_PADDING = 24
 
-MAX_INPUT_PIXELS = max(
-    1_000_000,
-    _int("SR_MAX_NATIVE_PIXELS", 8_000_000),
-)
+# A passing result must improve both structural edge response
+# and fine-scale gradient concentration.
+MIN_EDGE_GAIN = 1.015
 
-MAX_OUTPUT_PIXELS = max(
-    1_000_000,
-    _int("SR_MAX_OUTPUT_PIXELS", 15_000_000),
-)
+MIN_ACUTANCE_GAIN = 1.005
 
-FACE_MIN_FREE_MB = max(
-    650,
-    _int("SR_FACE_MIN_FREE_MB", 900),
-)
+MIN_EDGE_PIXELS = 512
 
-MODEL_MIN_FREE_MB = max(
-    100,
-    _int("SR_MODEL_MIN_FREE_MB", 155),
-)
+_SESSION = None
 
-QUALITY_REGIONS = max(
-    2,
-    min(12, _int("SR_QUALITY_REGIONS", 6)),
-)
+_INPUT_NAME = None
 
-cv2.setNumThreads(CPU_THREADS)
+_OUTPUT_NAME = None
+
+_SESSION_LOCK = threading.RLock()
+
+_INFERENCE_LOCK = threading.RLock()
 
 
-def _clip(value):
-    return np.clip(
-        value,
-        0.0,
-        1.0,
-    )
+# ============================================================
+# Basic numerical utilities
+# ============================================================
+
+def _clip01(value):
+    return np.clip(value, 0.0, 1.0)
 
 
 def _smooth(low, high, value):
-    x = _clip(
-        (value - low)
-        / max(high - low, 1e-6)
+    x = _clip01(
+        (value - low) / max(high - low, 1e-6)
     )
 
     return x * x * (3.0 - 2.0 * x)
 
 
-def _blur(image, sigma):
+def _blur(image: np.ndarray, sigma: float) -> np.ndarray:
     return cv2.GaussianBlur(
         image,
         (0, 0),
-        sigmaX=float(sigma),
-        sigmaY=float(sigma),
+        sigmaX=sigma,
+        sigmaY=sigma,
         borderType=cv2.BORDER_REFLECT_101,
     )
 
 
-def _u8(image):
+def _gray(image: np.ndarray) -> np.ndarray:
+    if image.ndim == 2:
+        return image
+
+    return cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2GRAY,
+    )
+
+
+def _u8(image: np.ndarray) -> np.ndarray:
     return np.clip(
         np.rint(image),
         0,
@@ -196,39 +197,79 @@ def _u8(image):
     ).astype(np.uint8)
 
 
-def _gray(image):
-    return cv2.cvtColor(
+def _gradient(image: np.ndarray):
+    gx = cv2.Sobel(
         image,
-        cv2.COLOR_BGR2GRAY,
+        cv2.CV_32F,
+        1,
+        0,
+        ksize=3,
+        scale=0.125,
+        borderType=cv2.BORDER_REFLECT_101,
+    )
+
+    gy = cv2.Sobel(
+        image,
+        cv2.CV_32F,
+        0,
+        1,
+        ksize=3,
+        scale=0.125,
+        borderType=cv2.BORDER_REFLECT_101,
+    )
+
+    return gx, gy
+
+
+def _magnitude(image: np.ndarray) -> np.ndarray:
+    gx, gy = _gradient(image)
+
+    return cv2.magnitude(gx, gy)
+
+
+def _resize(
+    image: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    if image.shape[:2] == (height, width):
+        return image.copy()
+
+    return cv2.resize(
+        image,
+        (width, height),
+        interpolation=cv2.INTER_LANCZOS4,
     )
 
 
-def _read_number(path):
-    try:
-        value = Path(path).read_text().strip()
-
-        if value == "max":
-            return None
-
-        return int(value)
-
-    except (OSError, ValueError):
-        return None
-
+# ============================================================
+# Memory awareness
+# ============================================================
 
 def available_memory_mb() -> float:
-    """
-    Prefer cgroup memory accounting because host-wide
-    available memory may exceed the container allowance.
-    """
-
-    host_available = (
-        psutil.virtual_memory().available / MIB
+    system_available = (
+        psutil.virtual_memory().available
+        / (1024 * 1024)
     )
 
-    configured_limit = MEMORY_LIMIT_MB * MIB
+    available = float(system_available)
 
-    pairs = [
+    try:
+        rss = (
+            psutil.Process().memory_info().rss
+            / (1024 * 1024)
+        )
+
+        available = min(
+            available,
+            max(0.0, MEMORY_LIMIT_MB - rss),
+        )
+
+    except Exception:
+        pass
+
+    # cgroup v2 and v1 support.
+    locations = (
         (
             "/sys/fs/cgroup/memory.max",
             "/sys/fs/cgroup/memory.current",
@@ -237,46 +278,34 @@ def available_memory_mb() -> float:
             "/sys/fs/cgroup/memory/memory.limit_in_bytes",
             "/sys/fs/cgroup/memory/memory.usage_in_bytes",
         ),
-    ]
-
-    for limit_file, usage_file in pairs:
-        usage = _read_number(usage_file)
-        limit = _read_number(limit_file)
-
-        if usage is not None:
-            effective_limit = min(
-                configured_limit,
-                limit if limit else configured_limit,
-            )
-
-            return max(
-                0.0,
-                min(
-                    host_available,
-                    (effective_limit - usage) / MIB,
-                ),
-            )
-
-    process = psutil.Process()
-
-    rss = process.memory_info().rss
-
-    try:
-        parent = process.parent()
-
-        if parent:
-            rss += parent.memory_info().rss
-
-    except psutil.Error:
-        pass
-
-    return max(
-        0.0,
-        min(
-            host_available,
-            (configured_limit - rss) / MIB,
-        ),
     )
+
+    for limit_path, current_path in locations:
+        try:
+            limit_text = Path(limit_path).read_text().strip()
+
+            if limit_text == "max":
+                continue
+
+            limit = int(limit_text)
+
+            current = int(
+                Path(current_path).read_text().strip()
+            )
+
+            if 0 < limit < (1 << 60):
+                available = min(
+                    available,
+                    max(
+                        0.0,
+                        (limit - current) / (1024 * 1024),
+                    ),
+                )
+
+        except (OSError, ValueError):
+            continue
+
+    return available
 
 
 def check_budget(
@@ -285,171 +314,306 @@ def check_budget(
     target_width: int,
     target_height: int,
 ) -> None:
-    source_pixels = width * height
-    target_pixels = target_width * target_height
-
-    if source_pixels > MAX_INPUT_PIXELS:
-        raise EnhanceError(
-            "The original image exceeds the safe native "
-            "processing limit for this server. "
-            "Please upload a smaller original."
-        )
-
-    if target_pixels > MAX_OUTPUT_PIXELS:
-        raise EnhanceError(
-            "The requested resolution exceeds this server's "
-            "safe output pixel budget. "
-            "The image was not silently reduced."
-        )
-
-    expected_mb = (
-        source_pixels * 4
-        + target_pixels * 10
-    ) / MIB + 52
-
-    available = available_memory_mb()
-
-    log.info(
-        "SR_MEMORY_CHECK input=%dx%d target=%dx%d "
-        "available=%.1fMB estimated=%.1fMB",
+    if min(
         width,
         height,
         target_width,
         target_height,
-        available,
-        expected_mb,
-    )
-
-    if available < expected_mb:
+    ) < 1:
         raise EnhanceError(
-            "Insufficient available server memory for a "
-            "full-resolution result. Please retry later."
+            "Invalid image dimensions."
+        )
+
+    original_pixels = width * height
+
+    output_pixels = target_width * target_height
+
+    if original_pixels > MAX_INPUT_PIXELS:
+        raise EnhanceError(
+            "The original image exceeds the configured "
+            "native-resolution processing limit."
+        )
+
+    if output_pixels > MAX_OUTPUT_PIXELS:
+        raise EnhanceError(
+            "The requested output exceeds the configured "
+            "high-resolution pixel limit."
+        )
+
+    # Estimate retained images, padded model workspace,
+    # frequency-processing strips and encoder workspace.
+    tile_side = TILE_SIZE + 2 * TILE_PADDING
+
+    estimated_bytes = (
+        original_pixels * 10
+        + output_pixels * 10
+        + tile_side * tile_side * 950
+        + max(target_width, target_height)
+        * (STRIP_HEIGHT + 2 * STRIP_PADDING)
+        * 112
+        + 32 * 1024 * 1024
+    )
+
+    estimated_mb = estimated_bytes / (1024 * 1024)
+
+    free_mb = available_memory_mb()
+
+    log.info(
+        "SR_BUDGET source=%dx%d target=%dx%d "
+        "estimated=%.1fMB available=%.1fMB",
+        width,
+        height,
+        target_width,
+        target_height,
+        estimated_mb,
+        free_mb,
+    )
+
+    if free_mb > 0 and free_mb < estimated_mb:
+        raise EnhanceError(
+            "Insufficient available memory for full-quality "
+            "neural enhancement. Increase the server memory "
+            "or submit a smaller original."
         )
 
 
-def _session(path: Path):
-    import onnxruntime as ort
+# ============================================================
+# JPEG deblocking
+# ============================================================
 
-    options = ort.SessionOptions()
+def _deblock_axis(
+    plane: np.ndarray,
+    strength: float,
+) -> None:
+    """
+    Correct weak discontinuities at native JPEG block boundaries.
 
-    options.intra_op_num_threads = CPU_THREADS
-    options.inter_op_num_threads = 1
+    Strong real edges and fine structures are protected.
+    Plane is a floating-point luminance or chroma channel.
+    """
 
-    options.enable_cpu_mem_arena = False
-    options.enable_mem_pattern = False
+    width = plane.shape[1]
 
-    options.execution_mode = (
-        ort.ExecutionMode.ORT_SEQUENTIAL
-    )
+    if width < 12:
+        return
 
-    options.graph_optimization_level = (
-        ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    )
+    for x in range(8, width - 2, 8):
+        a = plane[:, x - 2].copy()
+        b = plane[:, x - 1].copy()
+        c = plane[:, x].copy()
+        d = plane[:, x + 1].copy()
 
-    return ort.InferenceSession(
-        str(path),
-        sess_options=options,
-        providers=["CPUExecutionProvider"],
-    )
+        jump = c - b
 
+        distance = np.abs(jump)
 
-def estimate_noise(image: np.ndarray) -> float:
-    height, width = image.shape[:2]
+        inside = (
+            np.abs(b - a)
+            + np.abs(d - c)
+        ) * 0.5
 
-    estimates = []
-
-    for fy in (0.20, 0.50, 0.80):
-        for fx in (0.20, 0.50, 0.80):
-            x = max(
-                0,
-                min(
-                    width - 160,
-                    int(width * fx) - 80,
-                ),
-            )
-
-            y = max(
-                0,
-                min(
-                    height - 160,
-                    int(height * fy) - 80,
-                ),
-            )
-
-            patch = image[
-                y:y + 160,
-                x:x + 160,
-            ]
-
-            if min(patch.shape[:2]) < 8:
-                continue
-
-            gray = _gray(patch).astype(
-                np.float32
-            )
-
-            base = _blur(gray, 1.4)
-
-            gx = cv2.Sobel(
-                base,
-                cv2.CV_32F,
-                1,
-                0,
-            )
-
-            gy = cv2.Sobel(
-                base,
-                cv2.CV_32F,
-                0,
-                1,
-            )
-
-            magnitude = cv2.magnitude(
-                gx,
-                gy,
-            )
-
-            flat = magnitude <= np.percentile(
-                magnitude,
-                30,
-            )
-
-            lap = cv2.Laplacian(
-                gray,
-                cv2.CV_32F,
-            )
-
-            values = lap[flat]
-
-            if values.size < 32:
-                continue
-
-            deviation = np.median(
-                np.abs(
-                    values - np.median(values)
-                )
-            )
-
-            estimates.append(
-                float(
-                    deviation
-                    / (0.67448975 * math.sqrt(20.0))
-                )
-            )
-
-    if not estimates:
-        return 1.0
-
-    return float(
-        np.clip(
-            np.percentile(estimates, 40),
+        # Discontinuity relative to the neighbouring slopes.
+        excess = np.maximum(
+            distance - inside * 1.35,
             0.0,
-            25.0,
         )
+
+        boundary = _smooth(
+            0.8,
+            5.0,
+            excess,
+        )
+
+        weak_edge = (
+            1.0
+            - _smooth(10.0, 27.0, distance)
+        )
+
+        smooth_region = (
+            1.0
+            - _smooth(5.0, 16.0, inside)
+        )
+
+        weight = (
+            boundary
+            * weak_edge
+            * smooth_region
+            * strength
+        )
+
+        correction = np.clip(
+            jump * 0.34 * weight,
+            -4.5,
+            4.5,
+        )
+
+        plane[:, x - 1] = b + correction
+
+        plane[:, x] = c - correction
+
+        plane[:, x - 2] = a + correction * 0.17
+
+        plane[:, x + 1] = d - correction * 0.17
+
+
+def deblock_jpeg(
+    image: np.ndarray,
+) -> np.ndarray:
+    """
+    Native-grid JPEG deblocking.
+
+    This deliberately avoids whole-image bilateral smoothing
+    or aggressive non-local means denoising.
+    """
+
+    ycc = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2YCrCb,
+    )
+
+    for index, strength in (
+        (0, 0.86),
+        (1, 0.56),
+        (2, 0.56),
+    ):
+        plane = ycc[:, :, index].astype(
+            np.float32
+        )
+
+        _deblock_axis(plane, strength)
+
+        _deblock_axis(plane.T, strength)
+
+        ycc[:, :, index] = _u8(plane)
+
+        del plane
+
+    return cv2.cvtColor(
+        ycc,
+        cv2.COLOR_YCrCb2BGR,
     )
 
 
-def _infer_tile(session, tile: np.ndarray) -> np.ndarray:
+# ============================================================
+# Neural network loading
+# ============================================================
+
+def _load_session():
+    global _SESSION
+    global _INPUT_NAME
+    global _OUTPUT_NAME
+
+    with _SESSION_LOCK:
+        if _SESSION is not None:
+            return _SESSION
+
+        try:
+            import onnxruntime as ort
+
+        except ImportError as exc:
+            raise EnhanceError(
+                "ONNX Runtime is not installed. "
+                "Rebuild the application using its Dockerfile."
+            ) from exc
+
+        if not MODEL_PATH.is_file():
+            raise EnhanceError(
+                "The Real-ESRGAN ONNX model is missing. "
+                "Neural enhancement cannot continue."
+            )
+
+        if MODEL_PATH.stat().st_size < 1_000_000:
+            raise EnhanceError(
+                "The Real-ESRGAN model file is incomplete."
+            )
+
+        options = ort.SessionOptions()
+
+        options.intra_op_num_threads = CPU_THREADS
+
+        options.inter_op_num_threads = 1
+
+        options.enable_cpu_mem_arena = False
+
+        options.enable_mem_pattern = False
+
+        options.execution_mode = (
+            ort.ExecutionMode.ORT_SEQUENTIAL
+        )
+
+        options.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
+
+        try:
+            session = ort.InferenceSession(
+                str(MODEL_PATH),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+
+            input_name = session.get_inputs()[0].name
+
+            output_name = session.get_outputs()[0].name
+
+            sample = np.zeros(
+                (1, 3, 16, 16),
+                dtype=np.float32,
+            )
+
+            result = session.run(
+                [output_name],
+                {input_name: sample},
+            )[0]
+
+            if result.shape != (1, 3, 64, 64):
+                raise RuntimeError(
+                    f"Unexpected output shape: {result.shape}"
+                )
+
+            if not np.isfinite(result).all():
+                raise RuntimeError(
+                    "The model produced invalid values."
+                )
+
+        except Exception as exc:
+            log.exception("SR_MODEL_INITIALIZATION_FAILED")
+
+            raise EnhanceError(
+                "The neural super-resolution model "
+                "could not be initialized."
+            ) from exc
+
+        _INPUT_NAME = input_name
+
+        _OUTPUT_NAME = output_name
+
+        _SESSION = session
+
+        log.info(
+            "SR_MODEL_READY model=%s provider=CPU threads=%d",
+            MODEL_PATH.name,
+            CPU_THREADS,
+        )
+
+        return _SESSION
+
+
+# ============================================================
+# Tiled Real-ESRGAN inference
+# ============================================================
+
+def _infer_tile(
+    tile: np.ndarray,
+) -> np.ndarray:
+    """
+    Neural inference on a padded BGR tile.
+
+    Returns a floating-point luminance image at exactly 4x.
+    """
+
+    session = _load_session()
+
     rgb = cv2.cvtColor(
         tile,
         cv2.COLOR_BGR2RGB,
@@ -462,631 +626,320 @@ def _infer_tile(session, tile: np.ndarray) -> np.ndarray:
 
     tensor *= 1.0 / 255.0
 
-    input_name = session.get_inputs()[0].name
+    try:
+        prediction = session.run(
+            [_OUTPUT_NAME],
+            {_INPUT_NAME: tensor},
+        )[0]
 
-    result = session.run(
-        None,
-        {input_name: tensor},
-    )[0]
+    except Exception as exc:
+        log.exception("SR_TILE_INFERENCE_FAILED")
 
-    height, width = tile.shape[:2]
+        raise EnhanceError(
+            "Neural tile reconstruction failed. "
+            "No interpolation-only fallback was used."
+        ) from exc
 
     expected = (
         1,
         3,
-        height * 4,
-        width * 4,
+        tile.shape[0] * 4,
+        tile.shape[1] * 4,
     )
 
-    if tuple(result.shape) != expected:
+    if prediction.shape != expected:
         raise EnhanceError(
-            "The ONNX model returned an unexpected output shape."
+            "The neural network returned an unexpected "
+            "tile resolution."
         )
 
-    if not np.isfinite(result).all():
+    if not np.isfinite(prediction).all():
         raise EnhanceError(
-            "The ONNX model returned invalid pixel values."
+            "The neural network produced invalid pixel values."
         )
 
-    # Model output is RGB, not BGR.
-    y = (
-        result[0, 0] * 0.299
-        + result[0, 1] * 0.587
-        + result[0, 2] * 0.114
+    # Use neural luminance only. Never directly replace
+    # the photograph's chromatic information.
+    luminance = (
+        prediction[0, 0] * 0.299
+        + prediction[0, 1] * 0.587
+        + prediction[0, 2] * 0.114
     )
 
-    return _u8(
-        y * 255.0
-    )
+    luminance *= 255.0
 
-
-def _opencv_luminance(
-    image: np.ndarray,
-    target_width: int,
-    target_height: int,
-    noise: float,
-) -> np.ndarray:
-    """
-    Low-strength luminance-only denoising followed by
-    two-step Lanczos interpolation.
-    """
-
-    gray = _gray(image)
-
-    height, width = gray.shape
-
-    strength = float(
-        np.clip(
-            noise * 0.32,
-            0.8,
-            3.0,
-        )
-    )
-
-    if noise > 0.7:
-        clean = cv2.fastNlMeansDenoising(
-            gray,
-            None,
-            h=strength,
-            templateWindowSize=7,
-            searchWindowSize=13,
-        )
-
-        gray = cv2.addWeighted(
-            gray,
-            0.72,
-            clean,
-            0.28,
-            0.0,
-        )
-
-        del clean
-
-    if (
-        target_width <= width
-        or target_height <= height
-    ):
-        return cv2.resize(
-            gray,
-            (target_width, target_height),
-            interpolation=cv2.INTER_AREA,
-        )
-
-    middle_width = max(
-        width,
-        int(round(
-            math.sqrt(width * target_width)
-        )),
-    )
-
-    middle_height = max(
-        height,
-        int(round(
-            math.sqrt(height * target_height)
-        )),
-    )
-
-    intermediate = cv2.resize(
-        gray,
-        (middle_width, middle_height),
-        interpolation=cv2.INTER_LANCZOS4,
-    )
-
-    result = cv2.resize(
-        intermediate,
-        (target_width, target_height),
-        interpolation=cv2.INTER_LANCZOS4,
-    )
-
-    del intermediate
-
-    return result
-
-
-def _fade(
-    length: int,
-    fade: int,
-    start_edge: bool,
-    end_edge: bool,
-) -> np.ndarray:
-    weights = np.ones(
-        length,
-        dtype=np.float32,
-    )
-
-    fade = min(
-        fade,
-        length // 2,
-    )
-
-    if fade <= 0:
-        return weights
-
-    ramp = np.linspace(
+    np.clip(
+        luminance,
         0.0,
-        1.0,
-        fade + 2,
-        dtype=np.float32,
-    )[1:-1]
-
-    ramp = (
-        0.5 - 0.5 * np.cos(np.pi * ramp)
+        255.0,
+        out=luminance,
     )
 
-    if not start_edge:
-        weights[:fade] = ramp
-
-    if not end_edge:
-        weights[-fade:] = ramp[::-1]
-
-    return weights
-
-
-def _onnx_reconstruct(
-    session,
-    image: np.ndarray,
-    target_width: int,
-    target_height: int,
-) -> np.ndarray:
-    """
-    Native-input tiled inference.
-
-    A moving output strip is used instead of two full-frame
-    float32 accumulation buffers.
-    """
-
-    height, width = image.shape[:2]
-
-    scale_x = target_width / width
-    scale_y = target_height / height
-
-    output = np.empty(
-        (target_height, target_width),
-        dtype=np.uint8,
-    )
-
-    carry_sum = None
-    carry_weight = None
-    carry_start = 0
-
-    count = 0
-
-    started = time.monotonic()
-
-    for y in range(0, height, TILE_SIZE):
-        bottom = min(
-            height,
-            y + TILE_SIZE,
-        )
-
-        blend_top = max(
-            0,
-            y - TILE_BLEND,
-        )
-
-        blend_bottom = min(
-            height,
-            bottom + TILE_BLEND,
-        )
-
-        output_top = round(
-            blend_top * scale_y
-        )
-
-        output_bottom = round(
-            blend_bottom * scale_y
-        )
-
-        strip_height = (
-            output_bottom - output_top
-        )
-
-        strip_sum = np.zeros(
-            (strip_height, target_width),
-            dtype=np.float32,
-        )
-
-        strip_weight = np.zeros_like(
-            strip_sum
-        )
-
-        if carry_sum is not None:
-            offset = (
-                carry_start - output_top
-            )
-
-            if offset < 0:
-                raise EnhanceError(
-                    "Invalid neural tile overlap."
-                )
-
-            end = offset + carry_sum.shape[0]
-
-            strip_sum[offset:end] += carry_sum
-            strip_weight[offset:end] += carry_weight
-
-            carry_sum = None
-            carry_weight = None
-
-        for x in range(0, width, TILE_SIZE):
-            right = min(
-                width,
-                x + TILE_SIZE,
-            )
-
-            blend_left = max(
-                0,
-                x - TILE_BLEND,
-            )
-
-            blend_right = min(
-                width,
-                right + TILE_BLEND,
-            )
-
-            read_left = max(
-                0,
-                blend_left - TILE_PADDING,
-            )
-
-            read_top = max(
-                0,
-                blend_top - TILE_PADDING,
-            )
-
-            read_right = min(
-                width,
-                blend_right + TILE_PADDING,
-            )
-
-            read_bottom = min(
-                height,
-                blend_bottom + TILE_PADDING,
-            )
-
-            tile = np.ascontiguousarray(
-                image[
-                    read_top:read_bottom,
-                    read_left:read_right,
-                ]
-            )
-
-            prediction = _infer_tile(
-                session,
-                tile,
-            )
-
-            output_left = round(
-                blend_left * scale_x
-            )
-
-            output_right = round(
-                blend_right * scale_x
-            )
-
-            xs = (
-                (
-                    np.arange(
-                        output_left,
-                        output_right,
-                        dtype=np.float32,
-                    )
-                    + 0.5
-                )
-                * (4.0 / scale_x)
-                - 0.5
-                - read_left * 4.0
-            )
-
-            ys = (
-                (
-                    np.arange(
-                        output_top,
-                        output_bottom,
-                        dtype=np.float32,
-                    )
-                    + 0.5
-                )
-                * (4.0 / scale_y)
-                - 0.5
-                - read_top * 4.0
-            )
-
-            map_x, map_y = np.meshgrid(
-                xs,
-                ys,
-            )
-
-            predicted = cv2.remap(
-                prediction,
-                map_x,
-                map_y,
-                interpolation=cv2.INTER_LANCZOS4,
-                borderMode=cv2.BORDER_REPLICATE,
-            )
-
-            wx = _fade(
-                predicted.shape[1],
-                max(
-                    1,
-                    round(
-                        TILE_BLEND * 2 * scale_x
-                    ),
-                ),
-                blend_left == 0,
-                blend_right == width,
-            )
-
-            wy = _fade(
-                predicted.shape[0],
-                max(
-                    1,
-                    round(
-                        TILE_BLEND * 2 * scale_y
-                    ),
-                ),
-                blend_top == 0,
-                blend_bottom == height,
-            )
-
-            weights = (
-                wy[:, None] * wx[None, :]
-            )
-
-            strip_sum[
-                :,
-                output_left:output_right,
-            ] += predicted * weights
-
-            strip_weight[
-                :,
-                output_left:output_right,
-            ] += weights
-
-            count += 1
-
-            if count % 12 == 0:
-                free_mb = available_memory_mb()
-
-                log.info(
-                    "ONNX_TILE_PROGRESS completed=%d "
-                    "free_memory=%.1fMB elapsed=%.2fs",
-                    count,
-                    free_mb,
-                    time.monotonic() - started,
-                )
-
-                if free_mb < 55:
-                    raise MemoryError(
-                        "Memory reserve reached during inference."
-                    )
-
-            del prediction
-            del predicted
-            del map_x
-            del map_y
-            del weights
-            del tile
-
-        if bottom == height:
-            safe_end = output_bottom
-
-        else:
-            safe_end = round(
-                max(
-                    0,
-                    bottom - TILE_BLEND,
-                ) * scale_y
-            )
-
-        rows = safe_end - output_top
-
-        if rows > 0:
-            accumulated = strip_sum[:rows]
-            weights = strip_weight[:rows]
-
-            if np.any(weights <= 0):
-                raise EnhanceError(
-                    "Incomplete neural tile coverage."
-                )
-
-            np.divide(
-                accumulated,
-                weights,
-                out=accumulated,
-            )
-
-            output[
-                output_top:safe_end
-            ] = _u8(accumulated)
-
-        if safe_end < output_bottom:
-            carry_start = safe_end
-
-            carry_sum = strip_sum[
-                rows:
-            ].copy()
-
-            carry_weight = strip_weight[
-                rows:
-            ].copy()
-
-        del strip_sum
-        del strip_weight
-
-    return output
+    return luminance
 
 
 def reconstruct(
     image: np.ndarray,
     target_width: int,
     target_height: int,
-    denoise_strength: float,
-):
+    denoise_strength: float = 0.20,
+) -> np.ndarray:
     """
-    Public interface retained for core.progress_worker.
+    Reconstruct at native input resolution using overlapping
+    context and globally aligned target coordinates.
+
+    The existing progress worker wraps this function and
+    _infer_tile(), so their interfaces are intentionally stable.
+
+    The denoise strength is baked into the Docker-exported model.
     """
+
+    del denoise_strength
 
     height, width = image.shape[:2]
 
-    noise = float(denoise_strength)
+    _load_session()
 
-    neural_allowed = (
-        ENGINE in ("auto", "onnx")
-        and MODEL_PATH.is_file()
-        and target_width > width
-        and target_height > height
-        and available_memory_mb() >= MODEL_MIN_FREE_MB
+    result = np.empty(
+        (target_height, target_width),
+        dtype=np.uint8,
     )
 
-    if neural_allowed:
-        session = None
+    scale_x = target_width / width
 
-        try:
-            session = _session(
-                MODEL_PATH
-            )
+    scale_y = target_height / height
 
-            log.info(
-                "SR_ENGINE_SELECTED engine=onnx "
-                "model=%s tile=%d padding=%d blend=%d",
-                MODEL_PATH.name,
-                TILE_SIZE,
-                TILE_PADDING,
-                TILE_BLEND,
-            )
-
-            prediction = _onnx_reconstruct(
-                session,
-                image,
-                target_width,
-                target_height,
-            )
-
-            return prediction, "onnx"
-
-        except Exception:
-            log.exception(
-                "ONNX_RECONSTRUCTION_FAILED "
-                "fallback=opencv"
-            )
-
-        finally:
-            session = None
-
-            gc.collect()
-
-    else:
-        log.info(
-            "SR_ENGINE_FALLBACK configured=%s "
-            "model_installed=%s available=%.1fMB",
-            ENGINE,
-            MODEL_PATH.is_file(),
-            available_memory_mb(),
-        )
-
-    prediction = _opencv_luminance(
-        image,
-        target_width,
-        target_height,
-        noise,
+    total_tiles = (
+        math.ceil(width / TILE_SIZE)
+        * math.ceil(height / TILE_SIZE)
     )
 
-    return prediction, "opencv"
+    log.info(
+        "SR_INFERENCE_STARTED tiles=%d tile_size=%d "
+        "padding=%d scale_x=%.4f scale_y=%.4f",
+        total_tiles,
+        TILE_SIZE,
+        TILE_PADDING,
+        scale_x,
+        scale_y,
+    )
 
+    completed = 0
+
+    for y0 in range(0, height, TILE_SIZE):
+        y1 = min(height, y0 + TILE_SIZE)
+
+        py0 = max(0, y0 - TILE_PADDING)
+
+        py1 = min(height, y1 + TILE_PADDING)
+
+        oy0 = round(y0 * target_height / height)
+
+        oy1 = round(y1 * target_height / height)
+
+        for x0 in range(0, width, TILE_SIZE):
+            x1 = min(width, x0 + TILE_SIZE)
+
+            px0 = max(0, x0 - TILE_PADDING)
+
+            px1 = min(width, x1 + TILE_PADDING)
+
+            ox0 = round(x0 * target_width / width)
+
+            ox1 = round(x1 * target_width / width)
+
+            tile = np.ascontiguousarray(
+                image[py0:py1, px0:px1]
+            )
+
+            neural = _infer_tile(tile)
+
+            if ox1 <= ox0 or oy1 <= oy0:
+                del neural
+                del tile
+
+                completed += 1
+
+                continue
+
+            # Suppress aliasing when reducing the native 4x
+            # network prediction to the exact requested size.
+            ratio_x = 4.0 / scale_x
+
+            ratio_y = 4.0 / scale_y
+
+            sigma_x = (
+                0.48 * math.sqrt(
+                    max(0.0, ratio_x * ratio_x - 1.0)
+                )
+            )
+
+            sigma_y = (
+                0.48 * math.sqrt(
+                    max(0.0, ratio_y * ratio_y - 1.0)
+                )
+            )
+
+            if max(sigma_x, sigma_y) > 0.35:
+                neural = cv2.GaussianBlur(
+                    neural,
+                    (0, 0),
+                    sigmaX=max(0.01, sigma_x),
+                    sigmaY=max(0.01, sigma_y),
+                    borderType=cv2.BORDER_REFLECT_101,
+                )
+
+            # Pixel-centre mapping is global, not tile-relative.
+            # This prevents rounding drift at tile boundaries.
+            xs = (
+                (
+                    np.arange(
+                        ox0,
+                        ox1,
+                        dtype=np.float32,
+                    )
+                    + 0.5
+                )
+                * (4.0 * width / target_width)
+                - 0.5
+                - 4.0 * px0
+            )
+
+            # Use small remapping strips for large scale factors.
+            for sy in range(oy0, oy1, 128):
+                ey = min(oy1, sy + 128)
+
+                ys = (
+                    (
+                        np.arange(
+                            sy,
+                            ey,
+                            dtype=np.float32,
+                        )
+                        + 0.5
+                    )
+                    * (4.0 * height / target_height)
+                    - 0.5
+                    - 4.0 * py0
+                )
+
+                map_x, map_y = np.meshgrid(
+                    xs,
+                    ys,
+                )
+
+                sampled = cv2.remap(
+                    neural,
+                    map_x,
+                    map_y,
+                    interpolation=cv2.INTER_CUBIC,
+                    borderMode=cv2.BORDER_REFLECT_101,
+                )
+
+                result[sy:ey, ox0:ox1] = _u8(
+                    sampled
+                )
+
+                del map_x
+                del map_y
+                del sampled
+
+            completed += 1
+
+            del neural
+            del tile
+
+            if completed % 50 == 0:
+                log.info(
+                    "SR_TILE_PROGRESS completed=%d total=%d",
+                    completed,
+                    total_tiles,
+                )
+
+    log.info(
+        "SR_INFERENCE_FINISHED tiles=%d",
+        completed,
+    )
+
+    return result
+
+
+# ============================================================
+# Face detection and protection
+# ============================================================
 
 def detect_faces(
     image: np.ndarray,
-) -> list:
+    target_width: int,
+    target_height: int,
+) -> list[tuple[int, int, int, int]]:
     height, width = image.shape[:2]
 
-    factor = min(
+    scale = min(
         1.0,
-        800.0 / max(height, width),
+        900.0 / max(height, width),
     )
 
-    small = cv2.resize(
-        image,
-        (
-            max(1, round(width * factor)),
-            max(1, round(height * factor)),
-        ),
-        interpolation=cv2.INTER_AREA,
-    )
-
-    gray = _gray(small)
-
-    cascade = cv2.CascadeClassifier(
-        cv2.data.haarcascades
-        + "haarcascade_frontalface_default.xml"
-    )
-
-    if cascade.empty():
-        return []
-
-    try:
-        faces = cascade.detectMultiScale(
-            cv2.equalizeHist(gray),
-            scaleFactor=1.08,
-            minNeighbors=6,
-            minSize=(28, 28),
+    if scale < 1.0:
+        preview = cv2.resize(
+            image,
+            (
+                max(1, round(width * scale)),
+                max(1, round(height * scale)),
+            ),
+            interpolation=cv2.INTER_AREA,
         )
 
-    except cv2.error:
-        return []
+    else:
+        preview = image
 
-    result = []
+    gray = _gray(preview)
 
-    for x, y, fw, fh in faces:
-        result.append(
-            (
-                max(0, round(x / factor)),
-                max(0, round(y / factor)),
-                max(1, round(fw / factor)),
-                max(1, round(fh / factor)),
+    try:
+        detector = cv2.CascadeClassifier(
+            str(
+                Path(cv2.data.haarcascades)
+                / "haarcascade_frontalface_default.xml"
             )
         )
 
-    return sorted(
-        result,
-        key=lambda item: item[2] * item[3],
-        reverse=True,
-    )[:8]
+        if detector.empty():
+            return []
 
+        faces = detector.detectMultiScale(
+            gray,
+            scaleFactor=1.10,
+            minNeighbors=5,
+            minSize=(32, 32),
+        )
 
-def _skin_mask(reference):
-    ycrcb = cv2.cvtColor(
-        reference,
-        cv2.COLOR_BGR2YCrCb,
-    )
+    except (cv2.error, AttributeError):
+        return []
 
-    cr = ycrcb[..., 1].astype(
-        np.float32
-    )
+    sx = target_width / preview.shape[1]
 
-    cb = ycrcb[..., 2].astype(
-        np.float32
-    )
+    sy = target_height / preview.shape[0]
 
-    skin = (
-        _smooth(128, 140, cr)
-        * (1.0 - _smooth(170, 187, cr))
-        * _smooth(74, 88, cb)
-        * (1.0 - _smooth(126, 142, cb))
-    )
+    regions = []
 
-    return _blur(
-        skin,
-        1.4,
-    )
+    for x, y, w, h in faces:
+        regions.append(
+            (
+                round(float(x) * sx),
+                round(float(y) * sy),
+                round(float(w) * sx),
+                round(float(h) * sy),
+            )
+        )
+
+    return regions
 
 
 def _face_mask(
-    shape,
-    faces,
-    offset_x,
-    offset_y,
-):
+    shape: tuple[int, int],
+    offset_y: int,
+    faces: list,
+) -> np.ndarray:
     height, width = shape
 
     mask = np.zeros(
@@ -1094,587 +947,23 @@ def _face_mask(
         dtype=np.float32,
     )
 
-    for x, y, fw, fh in faces:
-        cx = x + fw * 0.5 - offset_x
-        cy = y + fh * 0.5 - offset_y
-
-        rx = max(
-            1.0,
-            fw * 0.60,
-        )
-
-        ry = max(
-            1.0,
-            fh * 0.67,
-        )
-
-        if (
-            cx + rx < 0
-            or cy + ry < 0
-            or cx - rx >= width
-            or cy - ry >= height
-        ):
+    for x, y, w, h in faces:
+        if y + h < offset_y:
             continue
 
-        xx = (
-            np.arange(
-                width,
-                dtype=np.float32,
-            ) - cx
-        ) / rx
-
-        yy = (
-            np.arange(
-                height,
-                dtype=np.float32,
-            ) - cy
-        ) / ry
-
-        distance = (
-            yy[:, None] ** 2
-            + xx[None, :] ** 2
-        )
-
-        weight = (
-            1.0 - _smooth(
-                0.40,
-                1.0,
-                distance,
-            )
-        )
-
-        np.maximum(
-            mask,
-            weight,
-            out=mask,
-        )
-
-    return mask
-
-
-def _detail_tile(
-    reference,
-    prediction,
-    noise,
-    strength,
-    neural,
-    faces,
-    offset_x,
-    offset_y,
-):
-    y = _gray(reference).astype(
-        np.float32
-    )
-
-    predicted = prediction.astype(
-        np.float32
-    )
-
-    original_fine = (
-        y - _blur(y, 0.92)
-    )
-
-    original_mid = (
-        _blur(y, 0.92)
-        - _blur(y, 2.6)
-    )
-
-    predicted_high = (
-        predicted
-        - _blur(predicted, 1.65)
-    )
-
-    original_high = (
-        y - _blur(y, 1.65)
-    )
-
-    gx = cv2.Sobel(
-        y,
-        cv2.CV_32F,
-        1,
-        0,
-        ksize=3,
-    )
-
-    gy = cv2.Sobel(
-        y,
-        cv2.CV_32F,
-        0,
-        1,
-        ksize=3,
-    )
-
-    magnitude = (
-        cv2.magnitude(gx, gy)
-        / 8.0
-    )
-
-    structure = _smooth(
-        max(0.6, noise * 0.18),
-        max(4.5, noise * 0.85),
-        magnitude,
-    )
-
-    structure = _blur(
-        structure,
-        0.75,
-    )
-
-    skin = _skin_mask(
-        reference
-    )
-
-    face = _face_mask(
-        y.shape,
-        faces,
-        offset_x,
-        offset_y,
-    )
-
-    skin = np.maximum(
-        skin * (0.25 + face * 0.75),
-        face * 0.40,
-    )
-
-    # Texture and small reflective detail are detected from
-    # local image structure, not from a global image category.
-    local_mean = _blur(y, 2.0)
-
-    local_variance = np.maximum(
-        0.0,
-        _blur(y * y, 2.0)
-        - local_mean * local_mean,
-    )
-
-    texture = _smooth(
-        2.5,
-        18.0,
-        np.sqrt(local_variance),
-    )
-
-    reflective = (
-        _smooth(145.0, 220.0, y)
-        * _smooth(
-            1.5,
-            14.0,
-            np.maximum(
-                original_high,
-                0.0,
-            ),
-        )
-    )
-
-    threshold = max(
-        0.45,
-        noise * 0.20,
-    )
-
-    fine_gate = _smooth(
-        threshold,
-        threshold * 2.0 + 0.85,
-        np.abs(original_fine),
-    )
-
-    mid_gate = _smooth(
-        threshold * 0.8,
-        threshold * 2.2 + 1.0,
-        np.abs(original_mid),
-    )
-
-    # Never blindly substitute the neural luminance.
-    # Only add high-frequency information that is consistent
-    # with the original edges.
-    residual = (
-        predicted_high - original_high
-    )
-
-    agreement = (
-        predicted_high * original_high
-        >= 0.0
-    )
-
-    preserves_texture = (
-        np.abs(predicted_high)
-        >= np.abs(original_high) * 0.92
-    )
-
-    confidence = (
-        agreement.astype(np.float32)
-        * preserves_texture.astype(np.float32)
-    )
-
-    predicted_delta = np.clip(
-        residual,
-        -9.0,
-        9.0,
-    )
-
-    predicted_delta *= (
-        confidence
-        * structure
-        * (0.35 if neural else 0.14)
-    )
-
-    # Preserve low-frequency denoising benefits in flat areas.
-    # Do not allow a large brightness or texture replacement.
-    low_cleanup = np.clip(
-        _blur(predicted - y, 1.4),
-        -1.0,
-        1.0,
-    )
-
-    low_cleanup *= (
-        0.22
-        * (1.0 - structure)
-        * min(1.0, noise / 5.0)
-    )
-
-    # Stronger detail response for structured fabric, hair,
-    # ornamentation and small reflective material.
-    regional = (
-        0.65
-        + texture * 0.40
-        + structure * 0.25
-        + reflective * 0.15
-    )
-
-    # Gentler treatment of facial skin.
-    regional *= (
-        1.0
-        - skin * (
-            0.50 - 0.20 * structure
-        )
-    )
-
-    edge_guard = (
-        1.0
-        - 0.72 * _smooth(
-            20.0,
-            55.0,
-            magnitude,
-        )
-    )
-
-    highlight_guard = (
-        1.0
-        - _smooth(
-            226.0,
-            253.0,
-            y,
-        )
-    )
-
-    shadow_guard = _smooth(
-        4.0,
-        26.0,
-        y,
-    )
-
-    detail = (
-        0.73 * original_fine * fine_gate
-        + 0.28 * original_mid * mid_gate
-    )
-
-    detail *= (
-        strength
-        * regional
-        * edge_guard
-        * shadow_guard
-        * highlight_guard
-    )
-
-    detail += (
-        predicted_delta
-        * highlight_guard
-        * (1.0 - 0.38 * skin)
-    )
-
-    detail += low_cleanup
-
-    limit = (
-        2.2
-        + 4.8 * structure
-        + 1.3 * reflective
-        - 0.9 * skin
-    )
-
-    detail = np.clip(
-        detail,
-        -limit,
-        limit,
-    )
-
-    kernel = np.ones(
-        (3, 3),
-        dtype=np.uint8,
-    )
-
-    local_min = cv2.erode(
-        y,
-        kernel,
-    )
-
-    local_max = cv2.dilate(
-        y,
-        kernel,
-    )
-
-    candidate = np.clip(
-        y + detail,
-        local_min - 0.35,
-        local_max + 0.35,
-    )
-
-    difference = (
-        candidate - y
-    )
-
-    output = reference.astype(
-        np.float32
-    )
-
-    positive = (
-        255.0 - output.max(axis=2)
-    )
-
-    negative = output.min(
-        axis=2
-    )
-
-    difference = np.clip(
-        difference,
-        -negative,
-        positive,
-    )
-
-    output += difference[..., None]
-
-    return _u8(output)
-
-
-def fuse_details(
-    image: np.ndarray,
-    predicted_y: np.ndarray,
-    target_width: int,
-    target_height: int,
-    noise: float,
-    *,
-    engine: str = "opencv",
-    strength: float = DETAIL_STRENGTH,
-    faces: list | None = None,
-    reference: np.ndarray | None = None,
-) -> np.ndarray:
-    """
-    Public detail-fusion hook retained for live progress.
-    """
-
-    if reference is None:
-        reference = cv2.resize(
-            image,
-            (target_width, target_height),
-            interpolation=cv2.INTER_LANCZOS4,
-        )
-
-    output = np.empty_like(
-        reference
-    )
-
-    regions = faces or []
-
-    tile_size = 320
-    overlap = 18
-
-    for y in range(
-        0,
-        target_height,
-        tile_size,
-    ):
-        bottom = min(
-            target_height,
-            y + tile_size,
-        )
-
-        for x in range(
-            0,
-            target_width,
-            tile_size,
-        ):
-            right = min(
-                target_width,
-                x + tile_size,
-            )
-
-            x0 = max(
-                0,
-                x - overlap,
-            )
-
-            y0 = max(
-                0,
-                y - overlap,
-            )
-
-            x1 = min(
-                target_width,
-                right + overlap,
-            )
-
-            y1 = min(
-                target_height,
-                bottom + overlap,
-            )
-
-            processed = _detail_tile(
-                reference[
-                    y0:y1,
-                    x0:x1,
-                ],
-                predicted_y[
-                    y0:y1,
-                    x0:x1,
-                ],
-                noise,
-                strength,
-                engine == "onnx",
-                regions,
-                x0,
-                y0,
-            )
-
-            left = x - x0
-            top = y - y0
-
-            output[
-                y:bottom,
-                x:right,
-            ] = processed[
-                top:top + bottom - y,
-                left:left + right - x,
-            ]
-
-            del processed
-
-    return output
-
-
-def restore_faces(
-    image: np.ndarray,
-) -> int:
-    """
-    Optional restoration for compatible GFPGAN ONNX exports.
-
-    Required model contract:
-    - Input: NCHW RGB float32, [-1, 1]
-    - Input size: 512 x 512
-    - Output: NCHW RGB float32, [-1, 1]
-
-    YuNet provides five facial landmarks for alignment.
-    The effect is restricted to a feathered facial mask.
-    """
-
-    if FACE_MODE == "off":
-        return 0
-
-    if (
-        not FACE_MODEL_PATH.is_file()
-        or not YUNET_PATH.is_file()
-    ):
-        log.info(
-            "FACE_RESTORE_SKIPPED reason=model_not_installed"
-        )
-
-        return 0
-
-    free_mb = available_memory_mb()
-
-    if free_mb < FACE_MIN_FREE_MB:
-        log.info(
-            "FACE_RESTORE_SKIPPED reason=memory "
-            "available=%.1fMB required=%dMB",
-            free_mb,
-            FACE_MIN_FREE_MB,
-        )
-
-        return 0
-
-    session = None
-    detector = None
-    restored_count = 0
-
-    try:
-        height, width = image.shape[:2]
-
-        scale = min(
-            1.0,
-            960.0 / max(height, width),
-        )
-
-        detect_width = max(
-            32,
-            round(width * scale),
-        )
-
-        detect_height = max(
-            32,
-            round(height * scale),
-        )
-
-        small = cv2.resize(
-            image,
-            (detect_width, detect_height),
-            interpolation=cv2.INTER_AREA,
-        )
-
-        detector = cv2.FaceDetectorYN.create(
-            str(YUNET_PATH),
-            "",
-            (detect_width, detect_height),
-            0.90,
-            0.30,
-            100,
-        )
-
-        _, detections = detector.detect(
-            small
-        )
-
-        if detections is None:
-            return 0
-
-        session = _session(
-            FACE_MODEL_PATH
-        )
-
-        if len(session.get_inputs()) != 1:
-            log.warning(
-                "FACE_RESTORE_SKIPPED "
-                "reason=incompatible_model_inputs"
-            )
-
-            return 0
-
-        input_name = session.get_inputs()[0].name
-
-        template = np.array(
-            [
-                [192.98138, 239.94708],
-                [318.90277, 240.19360],
-                [256.63416, 314.01935],
-                [201.26117, 371.41043],
-                [313.08905, 371.15118],
-            ],
-            dtype=np.float32,
-        )
-
-        face_mask = np.zeros(
-            (512, 512),
-            dtype=np.float32,
-        )
+        if y > offset_y + height:
+            continue
 
         cv2.ellipse(
-            face_mask,
-            (256, 275),
-            (150, 180),
+            mask,
+            (
+                int(x + w * 0.50),
+                int(y + h * 0.52 - offset_y),
+            ),
+            (
+                max(1, int(w * 0.48)),
+                max(1, int(h * 0.57)),
+            ),
             0,
             0,
             360,
@@ -1682,732 +971,1005 @@ def restore_faces(
             -1,
         )
 
-        face_mask = _blur(
-            face_mask,
-            19.0,
+    if faces:
+        mask = _blur(mask, 4.0)
+
+    return mask
+
+
+def _skin_mask(
+    reference: np.ndarray,
+    luminance: np.ndarray,
+    texture: np.ndarray,
+    face_mask: np.ndarray,
+) -> np.ndarray:
+    ycc = cv2.cvtColor(
+        reference,
+        cv2.COLOR_BGR2YCrCb,
+    )
+
+    cr = ycc[:, :, 1].astype(np.float32)
+
+    cb = ycc[:, :, 2].astype(np.float32)
+
+    # Soft colour likelihood, not a hard skin classification.
+    chroma = np.exp(
+        -0.5
+        * (
+            ((cr - 151.0) / 20.0) ** 2
+            + ((cb - 110.0) / 22.0) ** 2
         )
+    )
 
-        for detection in detections[:4]:
-            x, y, fw, fh = (
-                detection[:4] / scale
-            )
-
-            if min(fw, fh) < 64:
-                continue
-
-            landmarks = (
-                detection[4:14]
-                .reshape(5, 2)
-                .astype(np.float32)
-                / scale
-            )
-
-            # Sort eyes and mouth corners by image position.
-            landmarks[:2] = landmarks[:2][
-                np.argsort(
-                    landmarks[:2, 0]
-                )
-            ]
-
-            landmarks[3:5] = landmarks[3:5][
-                np.argsort(
-                    landmarks[3:5, 0]
-                )
-            ]
-
-            transform, _ = cv2.estimateAffinePartial2D(
-                landmarks,
-                template,
-                method=cv2.LMEDS,
-            )
-
-            if transform is None:
-                continue
-
-            if not np.isfinite(transform).all():
-                continue
-
-            aligned = cv2.warpAffine(
-                image,
-                transform,
-                (512, 512),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_REFLECT_101,
-            )
-
-            rgb = cv2.cvtColor(
-                aligned,
-                cv2.COLOR_BGR2RGB,
-            )
-
-            tensor = np.ascontiguousarray(
-                rgb.transpose(2, 0, 1)[None],
-                dtype=np.float32,
-            )
-
-            tensor = tensor / 127.5 - 1.0
-
-            result = session.run(
-                None,
-                {input_name: tensor},
-            )[0]
-
-            if result.shape != (1, 3, 512, 512):
-                continue
-
-            if not np.isfinite(result).all():
-                continue
-
-            restored_rgb = _u8(
-                (
-                    result[0].transpose(1, 2, 0)
-                    + 1.0
-                ) * 127.5
-            )
-
-            restored = cv2.cvtColor(
-                restored_rgb,
-                cv2.COLOR_RGB2BGR,
-            )
-
-            original_y = _gray(
-                aligned
-            ).astype(np.float32)
-
-            restored_y = _gray(
-                restored
-            ).astype(np.float32)
-
-            # Only retain bounded high-frequency differences.
-            difference = (
-                restored_y
-                - _blur(restored_y, 1.5)
-                - original_y
-                + _blur(original_y, 1.5)
-            )
-
-            difference = np.clip(
-                difference,
-                -12.0,
-                12.0,
-            )
-
-            difference *= (
-                face_mask * 0.16
-            )
-
-            left = max(
-                0,
-                int(x - fw * 0.30),
-            )
-
-            top = max(
-                0,
-                int(y - fh * 0.30),
-            )
-
-            right = min(
-                width,
-                int(x + fw * 1.30),
-            )
-
-            bottom = min(
-                height,
-                int(y + fh * 1.30),
-            )
-
-            if right <= left or bottom <= top:
-                continue
-
-            inverse = cv2.invertAffineTransform(
-                transform
-            )
-
-            inverse[0, 2] -= left
-            inverse[1, 2] -= top
-
-            delta = cv2.warpAffine(
-                difference,
-                inverse,
-                (right - left, bottom - top),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0,
-            )
-
-            region = image[
-                top:bottom,
-                left:right,
-            ]
-
-            # Keep RGB channels inside their original headroom.
-            upper = (
-                255.0
-                - region.max(axis=2).astype(
-                    np.float32
-                )
-            )
-
-            lower = region.min(
-                axis=2
-            ).astype(np.float32)
-
-            delta = np.clip(
-                delta,
-                -lower,
-                upper,
-            )
-
-            region[:] = _u8(
-                region.astype(np.float32)
-                + delta[..., None]
-            )
-
-            restored_count += 1
-
-        return restored_count
-
-    except Exception:
-        log.exception(
-            "FACE_RESTORE_FAILED "
-            "keeping_original_face_detail=true"
+    exposure = (
+        _smooth(12.0, 45.0, luminance)
+        * (
+            1.0
+            - _smooth(225.0, 251.0, luminance)
         )
+    )
 
-        return restored_count
+    # Highly textured structures, including eyelashes,
+    # eyebrows, iris boundaries and embroidery, escape
+    # most of the skin protection.
+    smoothness = (
+        1.0
+        - _smooth(3.0, 13.0, texture)
+    )
 
-    finally:
-        session = None
-        detector = None
+    likelihood = (
+        chroma
+        * exposure
+        * (0.35 + 0.65 * face_mask)
+        * smoothness
+    )
 
-        gc.collect()
-
-
-def _lap_variance(gray):
-    if gray.size == 0:
-        return 0.0
-
-    if min(gray.shape[:2]) < 3:
-        return 0.0
-
-    # Calculate in strips to avoid a full-resolution
-    # floating-point Laplacian buffer.
-    height = gray.shape[0]
-
-    count = 0
-    total = 0.0
-    squared = 0.0
-
-    for y in range(0, height, 128):
-        end = min(
-            height,
-            y + 128,
-        )
-
-        top = max(
-            0,
-            y - 1,
-        )
-
-        bottom = min(
-            height,
-            end + 1,
-        )
-
-        lap = cv2.Laplacian(
-            gray[top:bottom],
-            cv2.CV_32F,
-        )
-
-        core = lap[
-            y - top:end - top
-        ]
-
-        count += core.size
-
-        total += float(
-            core.sum(dtype=np.float64)
-        )
-
-        squared += float(
-            np.square(core).sum(
-                dtype=np.float64
-            )
-        )
-
-    if count == 0:
-        return 0.0
-
-    return max(
-        0.0,
-        squared / count
-        - (total / count) ** 2,
+    return _clip01(
+        _blur(likelihood, 1.25)
     )
 
 
-def colour_metrics(image):
+# ============================================================
+# Luminance-only colour protection
+# ============================================================
+
+def _apply_luminance_delta(
+    bgr: np.ndarray,
+    delta: np.ndarray,
+) -> np.ndarray:
     """
-    Full-image saturation mean and luminance contrast.
+    Apply an equal change to all three original channels.
 
-    Evaluated strip-by-strip for bounded temporary memory.
+    The change is bounded by the available RGB headroom.
+    This avoids clipping a single colour channel and changing
+    hue unnecessarily.
     """
 
-    count = 0
-    sat_total = 0.0
-    gray_total = 0.0
-    gray_squared = 0.0
+    minimum = np.min(
+        bgr,
+        axis=2,
+    ).astype(np.float32)
 
-    for y in range(
+    maximum = np.max(
+        bgr,
+        axis=2,
+    ).astype(np.float32)
+
+    bounded = np.minimum(
+        np.maximum(delta, -minimum),
+        255.0 - maximum,
+    )
+
+    bounded = np.rint(
+        bounded
+    ).astype(np.int16)
+
+    result = (
+        bgr.astype(np.int16)
+        + bounded[:, :, None]
+    )
+
+    return np.clip(
+        result,
         0,
-        image.shape[0],
-        128,
-    ):
-        strip = image[
-            y:y + 128
-        ]
-
-        hsv = cv2.cvtColor(
-            strip,
-            cv2.COLOR_BGR2HSV,
-        )
-
-        gray = _gray(
-            strip
-        ).astype(np.float32)
-
-        count += gray.size
-
-        sat_total += float(
-            hsv[..., 1].sum(
-                dtype=np.float64
-            )
-        )
-
-        gray_total += float(
-            gray.sum(
-                dtype=np.float64
-            )
-        )
-
-        gray_squared += float(
-            np.square(gray).sum(
-                dtype=np.float64
-            )
-        )
-
-    mean = gray_total / count
-
-    contrast = math.sqrt(
-        max(
-            0.0,
-            gray_squared / count
-            - mean * mean,
-        )
-    )
-
-    return {
-        "saturation": sat_total / count,
-        "contrast": contrast,
-    }
+        255,
+    ).astype(np.uint8)
 
 
-def texture_regions(
-    gray: np.ndarray,
+# ============================================================
+# Frequency-separated detail reconstruction
+# ============================================================
+
+def _fuse_strip(
+    reference: np.ndarray,
+    neural: np.ndarray,
     faces: list,
-) -> list:
-    height, width = gray.shape
+    offset_y: int,
+    strength: float,
+) -> np.ndarray:
+    """
+    Recover structure at multiple spatial frequencies.
 
-    block = max(
-        24,
-        min(
-            128,
-            min(height, width) // 7,
-        ),
+    Low frequency:
+        Original exposure, colour and tonal structure.
+
+    Medium frequency:
+        Printed patterns, folds, embroidery and edge definition.
+
+    Fine frequency:
+        Fabric weave, eyelashes, hair and jewellery boundaries.
+    """
+
+    ref = _gray(reference).astype(np.float32)
+
+    sr = neural.astype(np.float32)
+
+    # --------------------------------------------------------
+    # Reference frequency decomposition
+    # --------------------------------------------------------
+
+    ref_fine_blur = _blur(ref, 0.82)
+
+    ref_medium_blur = _blur(ref, 2.10)
+
+    ref_low = _blur(ref, 4.20)
+
+    reference_fine = ref - ref_fine_blur
+
+    reference_medium = (
+        ref_fine_blur - ref_medium_blur
     )
 
-    candidates = []
-
-    for y in range(
-        0,
-        height - block + 1,
-        block,
-    ):
-        for x in range(
-            0,
-            width - block + 1,
-            block,
-        ):
-            cx = x + block / 2
-            cy = y + block / 2
-
-            if any(
-                fx <= cx <= fx + fw
-                and fy <= cy <= fy + fh
-                for fx, fy, fw, fh in faces
-            ):
-                continue
-
-            patch = gray[
-                y:y + block,
-                x:x + block,
-            ]
-
-            brightness = float(
-                patch.mean()
-            )
-
-            if (
-                brightness < 20
-                or brightness > 235
-            ):
-                continue
-
-            variance = _lap_variance(
-                patch
-            )
-
-            if variance > 10:
-                candidates.append(
-                    (
-                        variance,
-                        (x, y, block, block),
-                    )
-                )
-
-    candidates.sort(
-        key=lambda value: value[0],
-        reverse=True,
+    reference_structure = (
+        ref_medium_blur - ref_low
     )
 
-    return [
-        region
-        for _, region in candidates[
-            :QUALITY_REGIONS
-        ]
-    ]
+    # --------------------------------------------------------
+    # Neural frequency decomposition
+    # --------------------------------------------------------
 
+    sr_fine_blur = _blur(sr, 0.82)
 
-def _region_scores(
-    gray,
-    regions,
-):
-    scores = []
+    sr_medium_blur = _blur(sr, 2.10)
 
-    height, width = gray.shape
+    sr_low = _blur(sr, 4.20)
 
-    for x, y, rw, rh in regions:
-        x0 = max(0, int(x))
-        y0 = max(0, int(y))
+    neural_fine = sr - sr_fine_blur
 
-        x1 = min(
-            width,
-            int(x + rw),
-        )
-
-        y1 = min(
-            height,
-            int(y + rh),
-        )
-
-        if x1 - x0 < 8 or y1 - y0 < 8:
-            continue
-
-        patch = gray[
-            y0:y1,
-            x0:x1,
-        ]
-
-        scores.append(
-            _lap_variance(patch)
-        )
-
-    return scores
-
-
-def _mean(values):
-    return (
-        float(np.mean(values))
-        if values
-        else None
+    neural_medium = (
+        sr_fine_blur - sr_medium_blur
     )
 
-
-def quality_metrics(
-    image,
-    original_shape,
-    faces,
-    textures,
-):
-    original_height, original_width = (
-        original_shape[:2]
+    neural_structure = (
+        sr_medium_blur - sr_low
     )
 
-    gray = _gray(
-        image
+    # --------------------------------------------------------
+    # Structural evidence from the original photograph
+    # --------------------------------------------------------
+
+    original_gradient = _magnitude(
+        _blur(ref, 0.65)
     )
 
-    native_sharpness = _lap_variance(
-        gray
+    local_activity = _blur(
+        np.abs(reference_medium)
+        + np.abs(reference_fine) * 1.8,
+        1.35,
     )
 
-    height, width = gray.shape
-
-    sx = width / original_width
-    sy = height / original_height
-
-    def project(regions):
-        return [
-            (
-                round(x * sx),
-                round(y * sy),
-                max(1, round(rw * sx)),
-                max(1, round(rh * sy)),
-            )
-            for x, y, rw, rh in regions
-        ]
-
-    native_faces = _region_scores(
-        gray,
-        project(faces),
+    texture = _smooth(
+        0.65,
+        5.8,
+        local_activity,
     )
 
-    native_textures = _region_scores(
-        gray,
-        project(textures),
+    edge = _smooth(
+        1.2,
+        12.0,
+        original_gradient,
     )
 
-    if gray.shape == (
-        original_height,
-        original_width,
-    ):
-        back = gray
+    structure = np.maximum(
+        texture,
+        edge,
+    )
 
-    else:
-        back = cv2.resize(
-            gray,
-            (
-                original_width,
-                original_height,
-            ),
-            interpolation=cv2.INTER_AREA,
-        )
+    # Protect nearly uniform areas.
+    evidence = (
+        0.08
+        + 0.92 * structure
+    )
 
-    face_scores = _region_scores(
-        back,
+    # --------------------------------------------------------
+    # Skin-aware detail preservation
+    # --------------------------------------------------------
+
+    face = _face_mask(
+        ref.shape,
+        offset_y,
         faces,
     )
 
-    texture_scores = _region_scores(
-        back,
-        textures,
+    skin = _skin_mask(
+        reference,
+        ref,
+        local_activity,
+        face,
     )
 
-    result = {
-        "native": native_sharpness,
-        "native_face": _mean(native_faces),
-        "native_texture": _mean(native_textures),
-        "back": _lap_variance(back),
-        "face": _mean(face_scores),
-        "texture": _mean(texture_scores),
-        "face_regions": face_scores,
-        "texture_regions": texture_scores,
+    # Smooth skin receives much less enhancement,
+    # while naturally present skin texture remains untouched.
+    skin_protection = (
+        1.0 - 0.78 * skin
+    )
+
+    # Preserve highlights, particularly reflective jewellery.
+    highlight_protection = (
+        1.0
+        - 0.70 * _smooth(224.0, 251.0, ref)
+    )
+
+    shadow_protection = (
+        0.55
+        + 0.45 * _smooth(8.0, 38.0, ref)
+    )
+
+    protection = (
+        skin_protection
+        * highlight_protection
+        * shadow_protection
+    )
+
+    # --------------------------------------------------------
+    # Directional agreement
+    # --------------------------------------------------------
+
+    rgx, rgy = _gradient(
+        _blur(ref, 0.85)
+    )
+
+    ngx, ngy = _gradient(
+        _blur(sr, 0.85)
+    )
+
+    reference_magnitude = cv2.magnitude(
+        rgx,
+        rgy,
+    )
+
+    neural_magnitude = cv2.magnitude(
+        ngx,
+        ngy,
+    )
+
+    agreement = (
+        rgx * ngx + rgy * ngy
+    ) / (
+        reference_magnitude
+        * neural_magnitude
+        + 0.50
+    )
+
+    agreement = _clip01(
+        (agreement + 0.15) / 1.15
+    )
+
+    neural_confidence = (
+        0.30 + 0.70 * agreement
+    )
+
+    # --------------------------------------------------------
+    # Neural residuals, protected against smoothing
+    # --------------------------------------------------------
+
+    fine_residual = (
+        neural_fine - reference_fine
+    )
+
+    medium_residual = (
+        neural_medium - reference_medium
+    )
+
+    structure_residual = (
+        neural_structure - reference_structure
+    )
+
+    # Do not allow a smoother network prediction to erase
+    # strong existing photographic detail.
+    preserve_fine = (
+        np.abs(neural_fine)
+        < np.abs(reference_fine)
+    )
+
+    preserve_medium = (
+        np.abs(neural_medium)
+        < np.abs(reference_medium)
+    )
+
+    fine_residual = np.where(
+        preserve_fine,
+        fine_residual * 0.16,
+        fine_residual,
+    )
+
+    medium_residual = np.where(
+        preserve_medium,
+        medium_residual * 0.22,
+        medium_residual,
+    )
+
+    local_limit = (
+        1.25
+        + 5.50 * texture
+        + 8.00 * edge
+    )
+
+    fine_residual = np.clip(
+        fine_residual,
+        -local_limit,
+        local_limit,
+    )
+
+    medium_residual = np.clip(
+        medium_residual,
+        -local_limit * 1.15,
+        local_limit * 1.15,
+    )
+
+    structure_residual = np.clip(
+        structure_residual,
+        -4.0,
+        4.0,
+    )
+
+    # --------------------------------------------------------
+    # Texture and fine-edge recovery
+    # --------------------------------------------------------
+
+    neural_detail = (
+        fine_residual * 0.94
+        + medium_residual * 0.78
+        + structure_residual * 0.22
+    )
+
+    neural_detail *= neural_confidence
+
+    # Small reference-based acutance component.
+    # The original remains the structural anchor.
+    reference_detail = (
+        reference_fine * 0.40
+        + reference_medium * 0.22
+    )
+
+    reference_detail *= (
+        0.35
+        + 0.65 * structure
+    )
+
+    # Extra fine structure only where both inputs provide
+    # supporting evidence.
+    micro_detail = (
+        neural_fine
+        * 0.16
+        * texture
+        * neural_confidence
+    )
+
+    delta = (
+        neural_detail
+        + reference_detail
+        + micro_detail
+    )
+
+    delta *= (
+        strength
+        * evidence
+        * protection
+    )
+
+    # --------------------------------------------------------
+    # Halo suppression
+    # --------------------------------------------------------
+
+    kernel = np.ones(
+        (5, 5),
+        dtype=np.uint8,
+    )
+
+    local_min = cv2.erode(
+        ref,
+        kernel,
+    )
+
+    local_max = cv2.dilate(
+        ref,
+        kernel,
+    )
+
+    local_range = local_max - local_min
+
+    # Permit limited new detail inside texture.
+    # Restrict overshoot around high-contrast edges.
+    allowance = (
+        0.45
+        + 1.20 * texture
+        + 0.35 * edge
+    )
+
+    allowance *= (
+        1.0
+        - 0.65 * _smooth(
+            55.0,
+            155.0,
+            local_range,
+        )
+    )
+
+    max_delta = (
+        1.0
+        + 0.19 * local_range
+        + 2.5 * texture
+    )
+
+    max_delta = np.minimum(
+        max_delta,
+        16.0,
+    )
+
+    delta = np.clip(
+        delta,
+        -max_delta,
+        max_delta,
+    )
+
+    reconstructed = np.minimum(
+        np.maximum(
+            ref + delta,
+            local_min - allowance,
+        ),
+        local_max + allowance,
+    )
+
+    final_delta = reconstructed - ref
+
+    return _apply_luminance_delta(
+        reference,
+        final_delta,
+    )
+
+
+def fuse_details(
+    reference: np.ndarray,
+    neural: np.ndarray,
+    faces: list,
+    strength: float = DETAIL_STRENGTH,
+) -> np.ndarray:
+    """
+    Strip-based reconstruction to avoid full-resolution
+    floating-point RGB buffers.
+    """
+
+    height, width = reference.shape[:2]
+
+    if neural.shape != (height, width):
+        raise EnhanceError(
+            "Neural and reference dimensions do not match."
+        )
+
+    output = np.empty_like(reference)
+
+    for y0 in range(0, height, STRIP_HEIGHT):
+        y1 = min(
+            height,
+            y0 + STRIP_HEIGHT,
+        )
+
+        p0 = max(
+            0,
+            y0 - STRIP_PADDING,
+        )
+
+        p1 = min(
+            height,
+            y1 + STRIP_PADDING,
+        )
+
+        fused = _fuse_strip(
+            reference=reference[p0:p1],
+            neural=neural[p0:p1],
+            faces=faces,
+            offset_y=p0,
+            strength=strength,
+        )
+
+        output[y0:y1] = fused[
+            y0 - p0:y1 - p0
+        ]
+
+        del fused
+
+    return output
+
+
+# ============================================================
+# Colour verification
+# ============================================================
+
+def colour_reference(
+    image: np.ndarray,
+) -> np.ndarray:
+    height, width = image.shape[:2]
+
+    scale = min(
+        1.0,
+        512.0 / max(width, height),
+    )
+
+    return cv2.resize(
+        image,
+        (
+            max(1, round(width * scale)),
+            max(1, round(height * scale)),
+        ),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def colour_metrics(
+    image: np.ndarray,
+    reference: np.ndarray,
+) -> dict:
+    preview = cv2.resize(
+        image,
+        (
+            reference.shape[1],
+            reference.shape[0],
+        ),
+        interpolation=cv2.INTER_AREA,
+    )
+
+    source = cv2.cvtColor(
+        reference,
+        cv2.COLOR_BGR2YCrCb,
+    ).astype(np.float32)
+
+    result = cv2.cvtColor(
+        preview,
+        cv2.COLOR_BGR2YCrCb,
+    ).astype(np.float32)
+
+    difference = result - source
+
+    chroma_error = np.sqrt(
+        difference[:, :, 1] ** 2
+        + difference[:, :, 2] ** 2
+    )
+
+    brightness_error = float(
+        np.mean(difference[:, :, 0])
+    )
+
+    return {
+        "mean_chroma_error": float(
+            np.mean(chroma_error)
+        ),
+        "p95_chroma_error": float(
+            np.percentile(chroma_error, 95)
+        ),
+        "brightness_shift": brightness_error,
+        "mean_luma_error": float(
+            np.mean(
+                np.abs(difference[:, :, 0])
+            )
+        ),
     }
 
-    result.update(
-        colour_metrics(image)
+
+def colour_ok(metrics: dict) -> bool:
+    return (
+        metrics["mean_chroma_error"] <= 2.0
+        and metrics["p95_chroma_error"] <= 5.0
+        and abs(metrics["brightness_shift"]) <= 1.25
+        and metrics["mean_luma_error"] <= 4.0
     )
 
-    return result
 
+# ============================================================
+# Structural sharpness verification
+# ============================================================
 
-def _relative_difference(
-    value,
-    reference,
+def _verification_gradient(
+    image: np.ndarray,
+    sigma: float,
 ):
-    if abs(reference) < 1e-6:
-        return (
-            0.0
-            if abs(value) < 1e-6
-            else float("inf")
+    softened = _blur(
+        image.astype(np.float32),
+        sigma,
+    )
+
+    return _gradient(softened)
+
+
+def quality_metrics(
+    candidate: np.ndarray,
+    baseline: np.ndarray,
+) -> dict:
+    """
+    Compare candidate against the untreated Lanczos baseline.
+
+    Sharpness is evaluated at the same original-image edges.
+
+    1. Fine-scale projected gradient:
+       candidate gradients aligned with original edges.
+
+    2. Acutance:
+       fine-scale edge response divided by broader-scale
+       edge response.
+
+    Random noise is discouraged by prefiltering, selecting
+    edges from the reference only and rejecting gradients
+    pointing in unrelated directions.
+
+    This is not a perceptual ground-truth fidelity measurement.
+    """
+
+    candidate_gray = _gray(candidate)
+
+    baseline_gray = _gray(baseline)
+
+    if candidate_gray.shape != baseline_gray.shape:
+        raise EnhanceError(
+            "Quality comparison dimensions do not match."
         )
 
-    return abs(
-        value - reference
-    ) / abs(reference)
+    height, width = baseline_gray.shape
 
+    reference_fine_sum = 0.0
 
-def colour_ok(
-    metrics,
-    original,
-):
-    for name in (
-        "saturation",
-        "contrast",
-    ):
-        reference = original[name]
-        measured = metrics[name]
+    candidate_fine_sum = 0.0
 
-        if reference < 1.0:
-            if abs(measured - reference) > 0.30:
-                return False
+    reference_broad_sum = 0.0
 
-        elif _relative_difference(
-            measured,
-            reference,
-        ) > 0.03:
-            return False
+    candidate_broad_sum = 0.0
 
-    return True
+    edge_pixels = 0
 
-
-def sharpness_ok(
-    metrics,
-    baseline,
-):
-    for name in (
-        "native",
-        "back",
-        "native_face",
-        "native_texture",
-        "face",
-        "texture",
-    ):
-        reference = baseline.get(
-            name
+    for y0 in range(0, height, STRIP_HEIGHT):
+        y1 = min(
+            height,
+            y0 + STRIP_HEIGHT,
         )
 
-        value = metrics.get(
-            name
+        p0 = max(0, y0 - 12)
+
+        p1 = min(height, y1 + 12)
+
+        ref = baseline_gray[p0:p1]
+
+        test = candidate_gray[p0:p1]
+
+        section = slice(
+            y0 - p0,
+            y1 - p0,
         )
 
-        if (
-            reference is None
-            or value is None
-            or reference < 1.0
-        ):
+        rfx, rfy = _verification_gradient(
+            ref,
+            0.90,
+        )
+
+        cfx, cfy = _verification_gradient(
+            test,
+            0.90,
+        )
+
+        rbx, rby = _verification_gradient(
+            ref,
+            2.20,
+        )
+
+        cbx, cby = _verification_gradient(
+            test,
+            2.20,
+        )
+
+        rfx = rfx[section]
+        rfy = rfy[section]
+
+        cfx = cfx[section]
+        cfy = cfy[section]
+
+        rbx = rbx[section]
+        rby = rby[section]
+
+        cbx = cbx[section]
+        cby = cby[section]
+
+        ref_fine = cv2.magnitude(
+            rfx,
+            rfy,
+        )
+
+        ref_broad = cv2.magnitude(
+            rbx,
+            rby,
+        )
+
+        # Select genuine reference-supported edges.
+        mask = (
+            (ref_fine >= 2.5)
+            & (ref_broad >= 1.20)
+            & (ref_fine <= 90.0)
+        )
+
+        # Exclude the outer image border.
+        if width > 12:
+            mask[:, :5] = False
+            mask[:, -5:] = False
+
+        if y0 == 0:
+            mask[:5] = False
+
+        if y1 == height:
+            mask[-5:] = False
+
+        count = int(
+            np.count_nonzero(mask)
+        )
+
+        if count == 0:
             continue
 
-        if value < reference:
-            return False
+        ref_f = ref_fine[mask]
 
-    # No detected texture or face region may regress
-    # materially while another region compensates for it.
-    for name in (
-        "face_regions",
-        "texture_regions",
+        ref_b = ref_broad[mask]
+
+        # Only count candidate gradient energy in the
+        # direction of the original edge.
+        cand_f = (
+            cfx[mask] * rfx[mask]
+            + cfy[mask] * rfy[mask]
+        ) / np.maximum(ref_f, 1e-5)
+
+        cand_b = (
+            cbx[mask] * rbx[mask]
+            + cby[mask] * rby[mask]
+        ) / np.maximum(ref_b, 1e-5)
+
+        # Prevent a few extreme responses from dominating.
+        cand_f = np.clip(
+            cand_f,
+            0.0,
+            ref_f * 1.75,
+        )
+
+        cand_b = np.clip(
+            cand_b,
+            0.0,
+            ref_b * 1.75,
+        )
+
+        reference_fine_sum += float(
+            np.sum(ref_f, dtype=np.float64)
+        )
+
+        candidate_fine_sum += float(
+            np.sum(cand_f, dtype=np.float64)
+        )
+
+        reference_broad_sum += float(
+            np.sum(ref_b, dtype=np.float64)
+        )
+
+        candidate_broad_sum += float(
+            np.sum(cand_b, dtype=np.float64)
+        )
+
+        edge_pixels += count
+
+    if (
+        edge_pixels < MIN_EDGE_PIXELS
+        or reference_fine_sum <= 0.0
+        or reference_broad_sum <= 0.0
     ):
-        for value, reference in zip(
-            metrics.get(name, []),
-            baseline.get(name, []),
-        ):
-            if (
-                reference >= 1.0
-                and value < reference * 0.97
-            ):
-                return False
+        raise EnhanceError(
+            "The photograph does not contain enough measurable "
+            "edge information for reliable sharpness verification."
+        )
 
-    return True
+    baseline_edge = (
+        reference_fine_sum / edge_pixels
+    )
+
+    candidate_edge = (
+        candidate_fine_sum / edge_pixels
+    )
+
+    baseline_acutance = (
+        reference_fine_sum
+        / max(reference_broad_sum, 1e-6)
+    )
+
+    candidate_acutance = (
+        candidate_fine_sum
+        / max(candidate_broad_sum, 1e-6)
+    )
+
+    edge_gain = (
+        candidate_edge
+        / max(baseline_edge, 1e-6)
+    )
+
+    acutance_gain = (
+        candidate_acutance
+        / max(baseline_acutance, 1e-6)
+    )
+
+    return {
+        "edge_pixels": edge_pixels,
+        "baseline_edge": float(baseline_edge),
+        "candidate_edge": float(candidate_edge),
+        "edge_gain": float(edge_gain),
+        "baseline_acutance": float(
+            baseline_acutance
+        ),
+        "candidate_acutance": float(
+            candidate_acutance
+        ),
+        "acutance_gain": float(acutance_gain),
+        "edge_gain_percent": float(
+            (edge_gain - 1.0) * 100.0
+        ),
+        "acutance_gain_percent": float(
+            (acutance_gain - 1.0) * 100.0
+        ),
+    }
+
+
+def sharpness_ok(metrics: dict) -> bool:
+    return (
+        math.isfinite(metrics["edge_gain"])
+        and math.isfinite(
+            metrics["acutance_gain"]
+        )
+        and metrics["edge_pixels"] >= MIN_EDGE_PIXELS
+        and metrics["edge_gain"] >= MIN_EDGE_GAIN
+        and metrics["acutance_gain"] >= MIN_ACUTANCE_GAIN
+    )
 
 
 def log_metrics(
-    label,
-    metrics,
-):
-    def rounded(value):
-        if value is None:
-            return "n/a"
-
-        return f"{value:.2f}"
-
+    stage: str,
+    metrics: dict,
+) -> None:
     log.info(
-        "QUALITY_METRICS stage=%s "
-        "native=%s native_face=%s "
-        "native_texture=%s back=%s "
-        "face=%s texture=%s "
-        "saturation=%s contrast=%s "
-        "face_regions=%s texture_regions=%s",
-        label,
-        rounded(metrics["native"]),
-        rounded(metrics["native_face"]),
-        rounded(metrics["native_texture"]),
-        rounded(metrics["back"]),
-        rounded(metrics["face"]),
-        rounded(metrics["texture"]),
-        rounded(metrics["saturation"]),
-        rounded(metrics["contrast"]),
-        [
-            round(v, 2)
-            for v in metrics["face_regions"]
-        ],
-        [
-            round(v, 2)
-            for v in metrics["texture_regions"]
-        ],
+        "SR_QUALITY stage=%s "
+        "edge_pixels=%d "
+        "baseline_edge=%.5f "
+        "candidate_edge=%.5f "
+        "edge_gain=%.3f%% "
+        "baseline_acutance=%.5f "
+        "candidate_acutance=%.5f "
+        "acutance_gain=%.3f%% "
+        "passed=%s",
+        stage,
+        metrics["edge_pixels"],
+        metrics["baseline_edge"],
+        metrics["candidate_edge"],
+        metrics["edge_gain_percent"],
+        metrics["baseline_acutance"],
+        metrics["candidate_acutance"],
+        metrics["acutance_gain_percent"],
+        sharpness_ok(metrics),
     )
 
+
+# ============================================================
+# Fine photographic grain
+# ============================================================
 
 def add_fine_grain(
     image: np.ndarray,
 ) -> None:
     """
-    Extremely restrained monochromatic grain.
+    Restrained monochromatic grain.
 
-    Applied only after sharpness evaluation so grain cannot
-    be used to pass the detail quality gate.
+    Applied after the clean reconstruction has independently
+    passed structural sharpness verification.
     """
 
-    if GRAIN <= 0:
+    if GRAIN <= 0.0:
         return
 
-    rng = np.random.default_rng(
-        3719
-    )
+    rng = np.random.default_rng(3719)
 
-    for y in range(
-        0,
-        image.shape[0],
-        128,
-    ):
-        strip = image[
-            y:y + 128
-        ]
+    for y0 in range(0, image.shape[0], 96):
+        strip = image[y0:y0 + 96]
 
-        gray = _gray(strip).astype(
+        luminance = _gray(strip).astype(
             np.float32
         )
 
         noise = rng.standard_normal(
-            gray.shape,
+            luminance.shape,
             dtype=np.float32,
         )
 
-        weight = (
-            _smooth(25, 75, gray)
+        # Faint grain primarily in the midtones.
+        exposure = (
+            _smooth(12.0, 65.0, luminance)
             * (
                 1.0
-                - _smooth(195, 235, gray)
+                - _smooth(
+                    190.0,
+                    242.0,
+                    luminance,
+                )
             )
         )
 
         delta = np.clip(
-            noise * GRAIN * weight,
-            -1.0,
-            1.0,
+            noise * GRAIN * exposure,
+            -1.75,
+            1.75,
         )
 
-        delta = np.rint(delta).astype(
-            np.int16
+        strip[:] = _apply_luminance_delta(
+            strip,
+            delta,
         )
 
-        changed = (
-            strip.astype(np.int16)
-            + delta[..., None]
+
+# ============================================================
+# JPEG Q97 4:4:4
+# ============================================================
+
+def _write_jpeg(
+    image: np.ndarray,
+    path: str,
+) -> None:
+    rgb = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2RGB,
+    )
+
+    with Image.fromarray(rgb) as photo:
+        photo.save(
+            path,
+            format="JPEG",
+            quality=JPEG_QUALITY,
+            subsampling=JPEG_SUBSAMPLING,
+            optimize=False,
+            progressive=False,
         )
 
-        strip[:] = np.clip(
-            changed,
-            0,
-            255,
-        ).astype(np.uint8)
+    del rgb
+
+
+def _validate_jpeg_header(
+    path: str,
+    width: int,
+    height: int,
+) -> None:
+    with Image.open(path) as check:
+        if check.format != "JPEG":
+            raise EnhanceError(
+                "The encoded file is not a valid JPEG."
+            )
+
+        if check.size != (width, height):
+            raise EnhanceError(
+                "The JPEG dimensions do not match "
+                "the requested output."
+            )
+
+        if JpegImagePlugin.get_sampling(check) != 0:
+            raise EnhanceError(
+                "JPEG 4:4:4 verification failed."
+            )
+
+        check.verify()
 
 
 def save_jpeg(
@@ -2415,307 +1977,374 @@ def save_jpeg(
     output_path: str,
 ) -> tuple[int, int]:
     """
-    Encode a fresh JPEG directly from the uncompressed result.
-    No iterative compression from a previous JPEG.
+    Atomic fixed-quality export.
+
+    This function retains the signature required by the
+    repository's Docker build verification.
     """
 
-    if Path(output_path).suffix.lower() not in (
-        ".jpg",
-        ".jpeg",
-    ):
+    path = Path(output_path)
+
+    if path.suffix.lower() not in (".jpg", ".jpeg"):
         raise EnhanceError(
             "High-resolution output requires a JPEG filename."
         )
 
-    temporary = output_path + ".part"
+    temporary = str(path) + ".part"
 
     try:
-        flags = [
-            int(cv2.IMWRITE_JPEG_QUALITY),
-            JPEG_QUALITY,
-            int(cv2.IMWRITE_JPEG_OPTIMIZE),
-            1,
-            int(cv2.IMWRITE_JPEG_PROGRESSIVE),
-            0,
-        ]
-
-        supports_sampling = (
-            hasattr(
-                cv2,
-                "IMWRITE_JPEG_SAMPLING_FACTOR",
-            )
-            and hasattr(
-                cv2,
-                "IMWRITE_JPEG_SAMPLING_FACTOR_444",
-            )
-        )
-
-        if supports_sampling:
-            flags.extend(
-                [
-                    int(
-                        cv2.IMWRITE_JPEG_SAMPLING_FACTOR
-                    ),
-                    int(
-                        cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444
-                    ),
-                ]
-            )
-
-            ok, encoded = cv2.imencode(
-                ".jpg",
-                image,
-                flags,
-            )
-
-            if not ok:
-                raise EnhanceError(
-                    "JPEG encoding failed."
-                )
-
-            encoded.tofile(
-                temporary
-            )
-
-            del encoded
-
-        else:
-            rgb = cv2.cvtColor(
-                image,
-                cv2.COLOR_BGR2RGB,
-            )
-
-            with Image.fromarray(rgb) as photo:
-                photo.save(
-                    temporary,
-                    format="JPEG",
-                    quality=JPEG_QUALITY,
-                    subsampling=0,
-                    optimize=True,
-                    progressive=False,
-                )
-
-            del rgb
-
-        with Image.open(temporary) as check:
-            if check.format != "JPEG":
-                raise EnhanceError(
-                    "Invalid output JPEG."
-                )
-
-            if check.size != (
-                image.shape[1],
-                image.shape[0],
-            ):
-                raise EnhanceError(
-                    "JPEG dimensions changed during encoding."
-                )
-
-            if JpegImagePlugin.get_sampling(check) != 0:
-                raise EnhanceError(
-                    "JPEG chroma subsampling was not disabled."
-                )
-
-            check.verify()
-
-        os.replace(
+        _write_jpeg(
+            image,
             temporary,
-            output_path,
         )
 
-        size = os.path.getsize(
-            output_path
-        )
-
-        log.info(
-            "JPEG_SAVED quality=%d sampling=4:4:4 "
-            "bytes=%d dimensions=%dx%d",
-            JPEG_QUALITY,
-            size,
+        _validate_jpeg_header(
+            temporary,
             image.shape[1],
             image.shape[0],
         )
 
-        return JPEG_QUALITY, size
+        os.replace(
+            temporary,
+            str(path),
+        )
+
+        return (
+            JPEG_QUALITY,
+            path.stat().st_size,
+        )
 
     finally:
-        if os.path.exists(temporary):
-            try:
-                os.remove(temporary)
-            except OSError:
-                pass
+        try:
+            Path(temporary).unlink(
+                missing_ok=True
+            )
 
+        except OSError:
+            log.warning(
+                "JPEG_TEMP_CLEANUP_FAILED path=%s",
+                temporary,
+            )
+
+
+def encoded_lanczos_baseline(
+    baseline: np.ndarray,
+) -> np.ndarray:
+    """
+    Encode and decode the plain Lanczos baseline using the
+    exact same JPEG quality and sampling as the candidate.
+    """
+
+    import io
+
+    buffer = io.BytesIO()
+
+    try:
+        rgb = cv2.cvtColor(
+            baseline,
+            cv2.COLOR_BGR2RGB,
+        )
+
+        with Image.fromarray(rgb) as photo:
+            photo.save(
+                buffer,
+                format="JPEG",
+                quality=JPEG_QUALITY,
+                subsampling=JPEG_SUBSAMPLING,
+                optimize=False,
+                progressive=False,
+            )
+
+        del rgb
+
+        encoded = np.frombuffer(
+            buffer.getvalue(),
+            dtype=np.uint8,
+        )
+
+        decoded = cv2.imdecode(
+            encoded,
+            cv2.IMREAD_COLOR,
+        )
+
+        if decoded is None:
+            raise EnhanceError(
+                "The Lanczos comparison JPEG "
+                "could not be decoded."
+            )
+
+        return _gray(decoded)
+
+    finally:
+        buffer.close()
+
+
+# ============================================================
+# Main reconstruction
+# ============================================================
 
 def enhance_super_resolution(
     image: np.ndarray,
     target_width: int,
     target_height: int,
-):
-    height, width = image.shape[:2]
+    *,
+    is_jpeg: bool = True,
+    orientation: int = 1,
+) -> tuple[np.ndarray, dict]:
+    """
+    Full photographic reconstruction.
 
-    check_budget(
-        width,
-        height,
+    image is the unrotated decoded BGR input. JPEG deblocking
+    is performed before EXIF orientation so the native JPEG
+    block grid remains correctly aligned.
+    """
+
+    if (
+        image is None
+        or image.size == 0
+        or image.ndim != 3
+        or image.shape[2] != 3
+        or image.dtype != np.uint8
+    ):
+        raise EnhanceError(
+            "Invalid image supplied for super-resolution."
+        )
+
+    with _INFERENCE_LOCK:
+        return _enhance_locked(
+            image=image,
+            target_width=target_width,
+            target_height=target_height,
+            is_jpeg=is_jpeg,
+            orientation=orientation,
+        )
+
+
+def apply_orientation(
+    image: np.ndarray,
+    orientation: int,
+) -> np.ndarray:
+    if orientation == 2:
+        return cv2.flip(image, 1)
+
+    if orientation == 3:
+        return cv2.rotate(
+            image,
+            cv2.ROTATE_180,
+        )
+
+    if orientation == 4:
+        return cv2.flip(image, 0)
+
+    if orientation == 5:
+        return cv2.transpose(image)
+
+    if orientation == 6:
+        return cv2.rotate(
+            image,
+            cv2.ROTATE_90_CLOCKWISE,
+        )
+
+    if orientation == 7:
+        return cv2.flip(
+            cv2.transpose(image),
+            -1,
+        )
+
+    if orientation == 8:
+        return cv2.rotate(
+            image,
+            cv2.ROTATE_90_COUNTERCLOCKWISE,
+        )
+
+    return image
+
+
+def _enhance_locked(
+    image: np.ndarray,
+    target_width: int,
+    target_height: int,
+    is_jpeg: bool,
+    orientation: int,
+) -> tuple[np.ndarray, dict]:
+    # --------------------------------------------------------
+    # Step 1: Native JPEG correction
+    # --------------------------------------------------------
+
+    if is_jpeg:
+        log.info("SR_STAGE native_jpeg_deblocking")
+
+        cleaned = deblock_jpeg(image)
+
+    else:
+        cleaned = image.copy()
+
+    cleaned = apply_orientation(
+        cleaned,
+        orientation,
+    )
+
+    original = apply_orientation(
+        image,
+        orientation,
+    )
+
+    height, width = original.shape[:2]
+
+    # --------------------------------------------------------
+    # Step 2: Unmodified Lanczos reference
+    # --------------------------------------------------------
+
+    log.info("SR_STAGE lanczos_baseline")
+
+    baseline = _resize(
+        original,
         target_width,
         target_height,
     )
 
-    noise = estimate_noise(
-        image
+    baseline_gray = _gray(baseline)
+
+    colour_anchor = colour_reference(
+        baseline
     )
 
-    faces = detect_faces(
-        image
+    # Matching JPEG comparison prevents the baseline from
+    # receiving a compression advantage or disadvantage.
+    encoded_baseline_gray = (
+        encoded_lanczos_baseline(baseline)
     )
 
-    source_gray = _gray(
-        image
-    )
-
-    textures = texture_regions(
-        source_gray,
-        faces,
-    )
-
-    del source_gray
-
-    original_metrics = quality_metrics(
-        image,
-        image.shape,
-        faces,
-        textures,
-    )
-
-    log_metrics(
-        "original",
-        original_metrics,
-    )
-
-    prediction, selected_engine = reconstruct(
-        image=image,
-        target_width=target_width,
-        target_height=target_height,
-        denoise_strength=noise,
-    )
+    del baseline
 
     gc.collect()
 
-    reference = cv2.resize(
-        image,
-        (target_width, target_height),
-        interpolation=cv2.INTER_LANCZOS4,
+    # --------------------------------------------------------
+    # Step 3: Face regions
+    # --------------------------------------------------------
+
+    faces = detect_faces(
+        cleaned,
+        target_width,
+        target_height,
     )
 
-    baseline_metrics = quality_metrics(
-        reference,
-        image.shape,
-        faces,
-        textures,
+    log.info(
+        "SR_STAGE face_analysis detected=%d",
+        len(faces),
     )
 
-    log_metrics(
-        "plain_lanczos",
-        baseline_metrics,
+    # --------------------------------------------------------
+    # Step 4: Mandatory neural inference
+    # --------------------------------------------------------
+
+    log.info("SR_STAGE neural_super_resolution")
+
+    neural = reconstruct(
+        image=cleaned,
+        target_width=target_width,
+        target_height=target_height,
+        denoise_strength=0.20,
     )
 
-    sx = target_width / width
-    sy = target_height / height
+    # --------------------------------------------------------
+    # Step 5: Clean photographic colour reference
+    # --------------------------------------------------------
 
-    projected_faces = [
-        (
-            round(x * sx),
-            round(y * sy),
-            max(1, round(fw * sx)),
-            max(1, round(fh * sy)),
-        )
-        for x, y, fw, fh in faces
-    ]
+    reference = _resize(
+        cleaned,
+        target_width,
+        target_height,
+    )
 
-    strengths = [
+    del cleaned
+
+    gc.collect()
+
+    # --------------------------------------------------------
+    # Step 6: Frequency reconstruction with bounded retries
+    # --------------------------------------------------------
+
+    strengths = (
         DETAIL_STRENGTH,
-        min(
-            1.15,
-            DETAIL_STRENGTH * 1.30,
-        ),
-        min(
-            1.30,
-            DETAIL_STRENGTH * 1.55,
-        ),
-    ]
+        min(1.30, DETAIL_STRENGTH * 1.16),
+        min(1.42, DETAIL_STRENGTH * 1.35),
+    )
 
     selected = None
+
     selected_metrics = None
+
+    selected_colour = None
+
     selected_strength = None
-    attempt_used = 0
-    restored_faces = 0
+
+    selected_attempt = None
+
+    tested_strengths = set()
 
     for attempt, strength in enumerate(
         strengths,
         start=1,
     ):
+        strength = round(
+            float(strength),
+            4,
+        )
+
+        if strength in tested_strengths:
+            continue
+
+        tested_strengths.add(strength)
+
         log.info(
-            "QUALITY_ATTEMPT attempt=%d "
-            "engine=%s strength=%.3f",
+            "SR_STAGE frequency_reconstruction "
+            "attempt=%d strength=%.4f",
             attempt,
-            selected_engine,
             strength,
         )
 
         candidate = fuse_details(
-            image=image,
-            predicted_y=prediction,
-            target_width=target_width,
-            target_height=target_height,
-            noise=noise,
-            engine=selected_engine,
-            strength=strength,
-            faces=projected_faces,
             reference=reference,
+            neural=neural,
+            faces=faces,
+            strength=strength,
         )
-
-        restored = 0
-
-        if faces:
-            restored = restore_faces(
-                candidate
-            )
 
         metrics = quality_metrics(
             candidate,
-            image.shape,
-            faces,
-            textures,
+            baseline_gray,
         )
 
         log_metrics(
-            f"attempt_{attempt}",
+            f"clean_attempt_{attempt}",
             metrics,
         )
 
-        passed_detail = sharpness_ok(
-            metrics,
-            baseline_metrics,
-        )
-
-        passed_colour = colour_ok(
-            metrics,
-            original_metrics,
+        colour = colour_metrics(
+            candidate,
+            colour_anchor,
         )
 
         log.info(
-            "QUALITY_GATE attempt=%d "
-            "detail=%s colour=%s",
+            "SR_COLOUR attempt=%d metrics=%s",
             attempt,
-            passed_detail,
-            passed_colour,
+            colour,
         )
 
-        if passed_detail and passed_colour:
+        if (
+            sharpness_ok(metrics)
+            and colour_ok(colour)
+        ):
             selected = candidate
+
             selected_metrics = metrics
+
+            selected_colour = colour
+
             selected_strength = strength
-            attempt_used = attempt
-            restored_faces = restored
+
+            selected_attempt = attempt
 
             break
 
@@ -2723,37 +2352,50 @@ def enhance_super_resolution(
 
         gc.collect()
 
-    del prediction
     del reference
+
+    del neural
 
     gc.collect()
 
     if selected is None:
         raise EnhanceError(
-            "The enhancement did not meet the minimum "
-            "detail and color-preservation quality checks. "
-            "A softer or incorrectly colored image was not sent."
+            "Neural reconstruction did not achieve a "
+            "reliable structural sharpness improvement "
+            "over the plain Lanczos reference without "
+            "exceeding the colour protection limits. "
+            "The result was rejected."
         )
+
+    # --------------------------------------------------------
+    # Step 7: Restrained grain
+    # --------------------------------------------------------
+
+    log.info(
+        "SR_STAGE fine_grain strength=%.3f",
+        GRAIN,
+    )
 
     add_fine_grain(
         selected
     )
 
     metadata = {
-        "engine": selected_engine,
-        "neural": selected_engine == "onnx",
+        "engine": ENGINE,
+        "neural": True,
         "faces": len(faces),
-        "restored_faces": restored_faces,
-        "noise": round(noise, 2),
-        "strength": selected_strength,
-        "attempt": attempt_used,
-        "native_input": True,
-        "original_metrics": original_metrics,
-        "baseline_metrics": baseline_metrics,
-        "output_metrics": selected_metrics,
         "face_regions": faces,
-        "texture_regions": textures,
-        "original_shape": image.shape,
+        "restored_faces": 0,
+        "original_shape": (height, width),
+        "strength": selected_strength,
+        "attempt": selected_attempt,
+        "jpeg_deblocked": bool(is_jpeg),
+        "grain": GRAIN,
+        "clean_metrics": selected_metrics,
+        "clean_colour": selected_colour,
+        "baseline_gray": baseline_gray,
+        "encoded_baseline_gray": encoded_baseline_gray,
+        "colour_anchor": colour_anchor,
     }
 
     return selected, metadata
