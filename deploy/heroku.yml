@@ -1,0 +1,7 @@
+# Copy to the repository root for Heroku container deploys:
+#     cp deploy/heroku.yml .
+build:
+  docker:
+    web: Dockerfile
+run:
+  web: python bot.py

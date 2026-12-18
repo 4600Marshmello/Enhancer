@@ -1,0 +1,45 @@
+# Copy to the repository root for Render Blueprint auto-detection:
+#     cp deploy/render.yaml .
+services:
+  - type: web
+    name: image-enhancer
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    region: oregon
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: MONGO_URI
+        sync: false
+      - key: DB_NAME
+        value: imageenhancer
+      - key: ADMINS
+        sync: false
+      - key: ENGINE
+        value: opencv
+      - key: DAILY_LIMIT
+        value: "10"
+      - key: WORKERS
+        value: "2"
+      - key: MAX_IMAGE_MB
+        value: "10"
+      - key: MAX_IMAGE_PIXELS
+        value: "25000000"
+      - key: RESULT_TTL_MINUTES
+        value: "30"
+      - key: FORCE_SUB_CHANNEL
+        value: ""
+      - key: BASE_URL
+        sync: false
+      - key: REPLICATE_API_TOKEN
+        sync: false
+      - key: HF_API_TOKEN
+        sync: false
