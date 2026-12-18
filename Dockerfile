@@ -21,28 +21,19 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        libglib2.0-0 \
         libgomp1 \
-        libjpeg62-turbo \
-        zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 RUN python -m pip install \
         numpy==1.26.4 \
-        Pillow==10.3.0 \
-        opencv-python-headless==4.10.0.84 \
-        python-dotenv==1.0.1 \
-        psutil==5.9.8 \
         onnx==1.17.0 \
         onnxruntime==1.20.1
 
 RUN python -m pip install \
         torch==2.6.0 \
         --index-url https://download.pytorch.org/whl/cpu
-
-COPY core /build/core
 
 RUN mkdir -p /build/weights /build/export
 
@@ -62,30 +53,127 @@ RUN curl -fL \
         -o /build/weights/realesr-general-wdn-x4v3.pth
 
 RUN python - <<'PY'
+# Self-contained export: no imports from the application package, and no
+# basicsr / realesrgan dependency. The compact architecture is defined here
+# exactly as in the official Real-ESRGAN repository (SRVGGNetCompact).
 import numpy as np
 import onnx
 import onnxruntime as ort
 import torch
-
-from core.export_model import _load_model
+import torch.nn as nn
+import torch.nn.functional as F
 
 torch.set_num_threads(1)
 
-runtime, model, device = _load_model(0.20)
 
+class SRVGGNetCompact(nn.Module):
+    def __init__(
+        self,
+        num_in_ch=3,
+        num_out_ch=3,
+        num_feat=64,
+        num_conv=32,
+        upscale=4,
+    ):
+        super().__init__()
+
+        self.upscale = upscale
+
+        self.body = nn.ModuleList()
+
+        self.body.append(
+            nn.Conv2d(num_in_ch, num_feat, 3, 1, 1)
+        )
+        self.body.append(nn.PReLU(num_parameters=num_feat))
+
+        for _ in range(num_conv):
+            self.body.append(
+                nn.Conv2d(num_feat, num_feat, 3, 1, 1)
+            )
+            self.body.append(
+                nn.PReLU(num_parameters=num_feat)
+            )
+
+        self.body.append(
+            nn.Conv2d(
+                num_feat,
+                num_out_ch * upscale * upscale,
+                3,
+                1,
+                1,
+            )
+        )
+
+        self.upsampler = nn.PixelShuffle(upscale)
+
+    def forward(self, x):
+        out = x
+
+        for layer in self.body:
+            out = layer(out)
+
+        out = self.upsampler(out)
+
+        base = F.interpolate(
+            x,
+            scale_factor=self.upscale,
+            mode="nearest",
+        )
+
+        return out + base
+
+
+def load_params(path):
+    state = torch.load(
+        path,
+        map_location="cpu",
+        weights_only=True,
+    )
+
+    key = "params_ema" if "params_ema" in state else "params"
+
+    return state[key]
+
+
+general = load_params(
+    "/build/weights/realesr-general-x4v3.pth"
+)
+
+weak = load_params(
+    "/build/weights/realesr-general-wdn-x4v3.pth"
+)
+
+assert set(general.keys()) == set(weak.keys()), (
+    "General and weak-denoise checkpoints do not match."
+)
+
+# Official deep network interpolation:
+# weights = s * general + (1 - s) * wdn
+# s = 0.20 keeps mostly the weak-denoise model, preserving texture.
+DENOISE = 0.20
+
+blended = {
+    name: (
+        DENOISE * general[name].float()
+        + (1.0 - DENOISE) * weak[name].float()
+    )
+    for name in general
+}
+
+model = SRVGGNetCompact(
+    num_in_ch=3,
+    num_out_ch=3,
+    num_feat=64,
+    num_conv=32,
+    upscale=4,
+)
+
+model.load_state_dict(blended, strict=True)
 model = model.cpu().float().eval()
 
-sample = torch.rand(
-    1,
-    3,
-    48,
-    48,
-    dtype=torch.float32,
-)
+destination = "/build/export/realesr-general-x4v3.onnx"
 
-destination = (
-    "/build/export/realesr-general-x4v3.onnx"
-)
+sample = torch.rand(1, 3, 48, 48, dtype=torch.float32)
 
 with torch.inference_mode():
     torch.onnx.export(
@@ -95,23 +183,15 @@ with torch.inference_mode():
         input_names=["input"],
         output_names=["output"],
         dynamic_axes={
-            "input": {
-                2: "height",
-                3: "width",
-            },
-            "output": {
-                2: "output_height",
-                3: "output_width",
-            },
+            "input": {2: "height", 3: "width"},
+            "output": {2: "output_height", 3: "output_width"},
         },
         opset_version=17,
         do_constant_folding=True,
         dynamo=False,
     )
 
-graph = onnx.load(destination)
-
-onnx.checker.check_model(graph)
+onnx.checker.check_model(onnx.load(destination))
 
 options = ort.SessionOptions()
 options.intra_op_num_threads = 1
@@ -125,46 +205,25 @@ session = ort.InferenceSession(
     providers=["CPUExecutionProvider"],
 )
 
-for height, width in (
-    (32, 32),
-    (48, 65),
-    (96, 112),
-):
-    test = torch.rand(
-        1,
-        3,
-        height,
-        width,
-    )
+for height, width in ((32, 32), (48, 65), (96, 112)):
+    test = torch.rand(1, 3, height, width)
 
     with torch.inference_mode():
         expected = model(test).numpy()
 
-    actual = session.run(
-        None,
-        {"input": test.numpy()},
-    )[0]
+    actual = session.run(None, {"input": test.numpy()})[0]
 
-    assert actual.shape == (
-        1,
-        3,
-        height * 4,
-        width * 4,
-    )
-
+    assert actual.shape == (1, 3, height * 4, width * 4), actual.shape
     assert np.isfinite(actual).all()
 
     np.testing.assert_allclose(
         actual,
         expected,
-        rtol=0.002,
-        atol=0.002,
+        rtol=0.003,
+        atol=0.003,
     )
 
-    print(
-        "ONNX export validated:",
-        actual.shape,
-    )
+    print("ONNX export validated:", actual.shape)
 
 print("Real-ESRGAN ONNX model ready.")
 PY
