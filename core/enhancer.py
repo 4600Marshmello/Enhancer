@@ -1,18 +1,15 @@
 """
-Shared image enhancement engine.
+Shared texture-first image enhancement pipeline.
 
 Used by the Telegram bot and FastAPI website.
 
-Default behavior:
-- Original resolution
-- Natural detail enhancement
-- Adaptive denoising
-- Protected facial texture
-- Selective eye enhancement
-- Restrained color grading
-- Portrait-aware background softening
-- Optional face restoration
-- Explicit 4K and 8K upscaling
+Features:
+- Original-resolution texture enhancement
+- Adaptive detail reconstruction
+- Original colour preservation
+- Optional conservative face restoration
+- Source-anchored neural super-resolution
+- Resource-aware 4K and 8K processing
 """
 
 from __future__ import annotations
@@ -21,12 +18,15 @@ import asyncio
 import gc
 import logging
 import math
+import threading
 import time
+
 from typing import Optional
 
 import cv2
 import numpy as np
 
+from core import detail
 from core import natural
 from core import opencv as ops
 from core import realesrgan
@@ -44,21 +44,24 @@ from core.info import settings
 
 log = logging.getLogger(__name__)
 
-
 _engine: Optional["Pipeline"] = None
+
+# Prevent simultaneous inference using the shared model objects.
+_model_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# Enhancement pipeline
+# Pipeline
 # ---------------------------------------------------------------------------
 
 class Pipeline(Engine):
     """
-    Shared enhancement engine for all application entry points.
+    Texture-first enhancement engine.
 
-    All standard modes preserve the original dimensions.
+    Standard enhancement modes retain original dimensions.
 
-    Only explicit 4K and 8K requests may increase resolution.
+    Explicit 4K and 8K modes allow upscaling within the
+    active resource profile.
     """
 
     name = "pipeline"
@@ -67,14 +70,14 @@ class Pipeline(Engine):
         self._neural_checked: Optional[bool] = None
 
         log.info(
-            "Natural enhancement pipeline initialized: "
+            "Texture-first pipeline initialized: "
             "profile=%s engine=%s",
             settings.PROFILE_NAME,
             settings.ENGINE,
         )
 
     # -----------------------------------------------------------------------
-    # Optional neural processing
+    # Neural availability
     # -----------------------------------------------------------------------
 
     def _neural_ok(self) -> bool:
@@ -85,11 +88,13 @@ class Pipeline(Engine):
             return self._neural_checked
 
         try:
-            available = bool(realesrgan.torch_available())
+            available = bool(
+                realesrgan.torch_available()
+            )
 
         except Exception:
             log.exception(
-                "Unable to initialize optional neural stack"
+                "Optional neural stack initialization failed."
             )
             available = False
 
@@ -97,8 +102,7 @@ class Pipeline(Engine):
 
         if not available:
             log.info(
-                "Optional neural stack unavailable. "
-                "Using natural OpenCV enhancement."
+                "Using OpenCV texture enhancement."
             )
 
         return available
@@ -126,7 +130,7 @@ class Pipeline(Engine):
         )
 
     # -----------------------------------------------------------------------
-    # Output planning
+    # Resource planning
     # -----------------------------------------------------------------------
 
     @staticmethod
@@ -135,12 +139,6 @@ class Pipeline(Engine):
         width: int,
         height: int,
     ) -> int:
-        """
-        Apply profile limits to an upscale request.
-
-        Never reduce the original dimensions.
-        """
-
         current = max(width, height)
 
         if target <= current:
@@ -160,7 +158,9 @@ class Pipeline(Engine):
         )
 
         maximum_target = int(
-            math.floor(current * maximum_scale)
+            math.floor(
+                current * maximum_scale
+            )
         )
 
         result = max(
@@ -168,7 +168,6 @@ class Pipeline(Engine):
             min(target, maximum_target),
         )
 
-        # Account for rounding of the short side.
         while result > current:
             scale = result / current
 
@@ -182,12 +181,29 @@ class Pipeline(Engine):
                 int(round(height * scale)),
             )
 
-            if new_width * new_height <= pixel_budget:
+            if (
+                new_width * new_height
+                <= pixel_budget
+            ):
                 break
 
             result -= 1
 
         return result
+
+    @staticmethod
+    def _available_memory() -> float:
+        try:
+            return max(
+                0.0,
+                float(utils.available_ram_mb()),
+            )
+
+        except Exception:
+            log.exception(
+                "Could not determine available RAM."
+            )
+            return 0.0
 
     def _plan(
         self,
@@ -202,11 +218,19 @@ class Pipeline(Engine):
         plan = {
             "target": original,
             "face": False,
-            "engine": "opencv-natural",
+            "engine": "opencv-texture-v3",
             "notes": [],
+            "neural_detail": False,
+            "face_restored": False,
+            "upscaled": False,
         }
 
-        # Standard modes retain the exact input dimensions.
+        if mode == "colour":
+            plan["engine"] = "natural-colour"
+
+        elif mode == "denoise":
+            plan["engine"] = "natural-denoise"
+
         if mode in ("4k", "8k"):
             requested = (
                 settings.LONG_SIDE_4K
@@ -238,8 +262,8 @@ class Pipeline(Engine):
 
             elif target < requested:
                 plan["notes"].append(
-                    f"{mode.upper()} limited to {target}px "
-                    f"by resource profile."
+                    f"{mode.upper()} limited to "
+                    f"{target}px by resource profile."
                 )
 
         restore_allowed = (
@@ -250,49 +274,56 @@ class Pipeline(Engine):
             )
         )
 
-        # Preserve identity and skin texture by default.
-        # Neural face restoration is limited to Face mode or
-        # explicitly enabled restoration.
         wants_restore = (
             mode == "face"
             or (
                 settings.FACE_RESTORE == "on"
                 and mode in ("auto", "4k", "8k")
-                and bool(analysis.faces)
             )
         )
 
-        if wants_restore and restore_allowed:
+        if (
+            wants_restore
+            and restore_allowed
+            and analysis.faces
+        ):
             if self._neural_ok():
                 plan["face"] = True
 
             elif mode == "face":
                 plan["notes"].append(
-                    "Natural face enhancement used; "
-                    "optional restoration is unavailable."
+                    "Natural facial detail used; "
+                    "neural restoration unavailable."
                 )
 
-        elif mode == "face" and not restore_allowed:
-            plan["notes"].append(
-                "Natural face enhancement used."
-            )
+        elif mode == "face":
+            if not analysis.faces:
+                plan["notes"].append(
+                    "No face detected. "
+                    "Natural enhancement used."
+                )
+
+            else:
+                plan["notes"].append(
+                    "Natural facial detail enhancement used."
+                )
 
         return plan
 
     # -----------------------------------------------------------------------
-    # Optional face restoration
+    # Conservative facial restoration
     # -----------------------------------------------------------------------
 
     def _restore_faces(
         self,
         image: np.ndarray,
         analysis: natural.Analysis,
-    ) -> np.ndarray | None:
+    ) -> Optional[np.ndarray]:
         """
-        Apply optional restoration conservatively.
+        Transfer bounded facial luminance changes.
 
-        Restoration is blended only around detected face regions
-        to avoid replacing the entire full-resolution image.
+        Preserve original colour and avoid replacing the
+        complete original face with the neural result.
         """
 
         if not analysis.faces:
@@ -304,21 +335,24 @@ class Pipeline(Engine):
         try:
             height, width = image.shape[:2]
 
-            maximum_side = int(
-                settings.FACE_MAX_SIDE
+            max_side = max(
+                64,
+                int(settings.FACE_MAX_SIDE),
             )
 
-            if max(height, width) > maximum_side:
+            if max(height, width) > max_side:
                 working = ops.resize_long_side(
                     image,
-                    maximum_side,
+                    max_side,
                 )
+
             else:
                 working = image
 
-            restored = realesrgan.hub.restore_faces(
-                working
-            )
+            with _model_lock:
+                restored = realesrgan.hub.restore_faces(
+                    working
+                )
 
             if restored is None:
                 return None
@@ -327,9 +361,6 @@ class Pipeline(Engine):
                 restored.ndim != 3
                 or restored.shape[2] != 3
             ):
-                log.warning(
-                    "Ignoring invalid face restoration result"
-                )
                 return None
 
             if restored.dtype != np.uint8:
@@ -345,14 +376,25 @@ class Pipeline(Engine):
 
             result = image.copy()
 
-            # Conservative maximum to avoid artificial skin.
-            blend_strength = min(
-                float(settings.FACE_BLEND),
-                0.26,
+            blend_strength = float(
+                np.clip(
+                    settings.FACE_BLEND,
+                    0.0,
+                    0.20,
+                )
             )
 
-            sx = width / analysis.analysis_width
-            sy = height / analysis.analysis_height
+            sx = (
+                width
+                / max(1, analysis.analysis_width)
+            )
+
+            sy = (
+                height
+                / max(1, analysis.analysis_height)
+            )
+
+            applied = False
 
             for x, y, fw, fh in analysis.faces:
                 left = max(
@@ -424,64 +466,75 @@ class Pipeline(Engine):
                     left:right,
                 ]
 
-                # Only blend bounded restoration differences.
-                # Large changes are more likely to alter identity.
-                for row in range(0, region_height, 256):
+                xx = np.linspace(
+                    -1.0,
+                    1.0,
+                    region_width,
+                    dtype=np.float32,
+                )
+
+                yy = np.linspace(
+                    -1.0,
+                    1.0,
+                    region_height,
+                    dtype=np.float32,
+                )
+
+                for row in range(
+                    0,
+                    region_height,
+                    192,
+                ):
                     end_row = min(
-                        row + 256,
+                        row + 192,
                         region_height,
                     )
 
                     original_part = original_region[
                         row:end_row
-                    ].astype(np.float32)
+                    ]
 
                     restored_part = restored_region[
                         row:end_row
-                    ].astype(np.float32)
+                    ]
+
+                    original_y = cv2.cvtColor(
+                        original_part,
+                        cv2.COLOR_BGR2GRAY,
+                    ).astype(np.float32)
+
+                    restored_y = cv2.cvtColor(
+                        restored_part,
+                        cv2.COLOR_BGR2GRAY,
+                    ).astype(np.float32)
 
                     difference = (
-                        restored_part - original_part
+                        restored_y - original_y
+                    )
+
+                    # Reject large identity-changing differences.
+                    reliability = (
+                        1.0
+                        - detail._smoothstep(
+                            12.0,
+                            42.0,
+                            np.abs(difference),
+                        )
                     )
 
                     difference = np.clip(
                         difference,
-                        -24.0,
-                        24.0,
-                    )
-
-                    xx = (
-                        np.arange(
-                            region_width,
-                            dtype=np.float32,
-                        )
-                        + 0.5
-                        - region_width * 0.5
-                    ) / max(
-                        1.0,
-                        region_width * 0.48,
-                    )
-
-                    yy = (
-                        np.arange(
-                            row,
-                            end_row,
-                            dtype=np.float32,
-                        )
-                        + 0.5
-                        - region_height * 0.5
-                    ) / max(
-                        1.0,
-                        region_height * 0.48,
+                        -16.0,
+                        16.0,
                     )
 
                     distance = (
                         xx[None, :] ** 2
-                        + yy[:, None] ** 2
+                        + yy[row:end_row, None] ** 2
                     )
 
                     mask = np.clip(
-                        (1.0 - distance) / 0.35,
+                        (1.0 - distance) / 0.38,
                         0.0,
                         1.0,
                     )
@@ -492,49 +545,54 @@ class Pipeline(Engine):
                         * (3.0 - 2.0 * mask)
                     )
 
-                    blended = (
-                        original_part
-                        + difference
-                        * mask[..., None]
+                    delta = (
+                        difference
+                        * reliability
+                        * mask
                         * blend_strength
                     )
 
                     result[
                         top + row:top + end_row,
                         left:right,
-                    ] = np.clip(
-                        np.rint(blended),
-                        0,
-                        255,
-                    ).astype(np.uint8)
+                    ] = detail._apply_luminance_delta(
+                        original_part,
+                        delta,
+                    )
+
+                    applied = True
+
+                del restored_region
+
+            if not applied:
+                return None
 
             return result
 
         except Exception:
             log.exception(
                 "Face restoration failed. "
-                "Keeping the natural enhancement."
+                "Keeping original facial texture."
             )
-
             return None
 
     # -----------------------------------------------------------------------
-    # Explicit upscaling
+    # Resize helpers
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _resize_exact(
+    def _output_size(
         image: np.ndarray,
         target: int,
-    ) -> np.ndarray:
+    ) -> tuple[int, int]:
         height, width = image.shape[:2]
 
         current = max(height, width)
 
         if target <= current:
-            return image
+            return width, height
 
-        scale = float(target) / current
+        scale = target / current
 
         new_width = max(
             1,
@@ -546,147 +604,289 @@ class Pipeline(Engine):
             int(round(height * scale)),
         )
 
-        return cv2.resize(
+        return new_width, new_height
+
+    @staticmethod
+    def _resize_exact(
+        image: np.ndarray,
+        target: int,
+    ) -> np.ndarray:
+        width, height = Pipeline._output_size(
             image,
-            (new_width, new_height),
-            interpolation=cv2.INTER_CUBIC,
+            target,
         )
 
-    def _upscale(
-        self,
-        image: np.ndarray,
-        plan: dict,
-        image_type: str,
-    ) -> np.ndarray:
-        target = int(plan["target"])
-
-        height, width = image.shape[:2]
-
-        current = max(height, width)
-
-        if target <= current:
+        if image.shape[:2] == (height, width):
             return image
 
-        scale = target / current
-
-        output_width = max(
-            1,
-            int(round(width * scale)),
+        return cv2.resize(
+            image,
+            (width, height),
+            interpolation=cv2.INTER_LANCZOS4,
         )
 
-        output_height = max(
-            1,
-            int(round(height * scale)),
-        )
+    @staticmethod
+    def _normalize_neural_output(
+        image: np.ndarray,
+        width: int,
+        height: int,
+    ) -> Optional[np.ndarray]:
+        if image is None:
+            return None
 
-        output_pixels = output_width * output_height
+        if (
+            image.ndim != 3
+            or image.shape[2] != 3
+        ):
+            return None
 
-        if not self._neural_ok():
-            result = self._resize_exact(
+        if image.dtype != np.uint8:
+            image = np.clip(
                 image,
-                target,
+                0,
+                255,
+            ).astype(np.uint8)
+
+        if image.shape[:2] != (height, width):
+            interpolation = (
+                cv2.INTER_AREA
+                if (
+                    image.shape[0] > height
+                    or image.shape[1] > width
+                )
+                else cv2.INTER_LANCZOS4
             )
 
-            plan["engine"] += " + bicubic"
+            image = cv2.resize(
+                image,
+                (width, height),
+                interpolation=interpolation,
+            )
 
-            return result
+        return image
 
-        # Approximate extra memory guard for optional model work.
+    # -----------------------------------------------------------------------
+    # Neural super-resolution
+    # -----------------------------------------------------------------------
+
+    def _neural_upscale(
+        self,
+        image: np.ndarray,
+        target: int,
+        image_type: str,
+        output_width: int,
+        output_height: int,
+        plan: dict,
+    ) -> Optional[np.ndarray]:
+        if not self._neural_ok():
+            return None
+
+        input_pixels = (
+            image.shape[0] * image.shape[1]
+        )
+
+        model_pixels = min(
+            input_pixels,
+            int(
+                settings.PROFILE[
+                    "model_max_input_pixels"
+                ]
+            ),
+        )
+
+        output_pixels = (
+            output_width * output_height
+        )
+
+        # The existing neural backend runs a native 4x model
+        # before resizing to the requested output dimensions.
+        raw_neural_pixels = model_pixels * 16
+
+        estimated_bytes = (
+            raw_neural_pixels * 18
+            + output_pixels * 12
+        )
+
         required_mb = (
-            output_pixels * 3.0 * 6.0
-        ) / (1024.0 * 1024.0)
+            estimated_bytes / (1024.0 * 1024.0)
+            + 256.0
+        )
 
-        try:
-            available_mb = float(
-                utils.available_ram_mb()
-            )
-
-        except Exception:
-            available_mb = 0.0
+        available_mb = self._available_memory()
 
         if available_mb < required_mb:
             log.warning(
                 "Skipping neural upscale: "
-                "estimated %.0f MB required, %.0f MB available",
+                "estimated %.0f MB needed, "
+                "%.0f MB available",
                 required_mb,
                 available_mb,
             )
 
             plan["notes"].append(
-                "Standard upscale used to conserve memory."
+                "Neural reconstruction skipped "
+                "to conserve memory."
             )
 
-            plan["engine"] += " + bicubic"
-
-            return self._resize_exact(
-                image,
-                target,
-            )
+            return None
 
         try:
             name = realesrgan.pick_upscaler(
                 image_type
             )
 
-            result = realesrgan.hub.upscale(
-                image,
-                name,
-                target,
-            )
-
-            if (
-                result is not None
-                and result.ndim == 3
-                and result.shape[2] == 3
-            ):
-                if result.dtype != np.uint8:
-                    result = np.clip(
-                        result,
-                        0,
-                        255,
-                    ).astype(np.uint8)
-
-                if result.shape[:2] != (
-                    output_height,
-                    output_width,
-                ):
-                    interpolation = (
-                        cv2.INTER_AREA
-                        if result.shape[0] > output_height
-                        else cv2.INTER_CUBIC
-                    )
-
-                    result = cv2.resize(
-                        result,
-                        (output_width, output_height),
-                        interpolation=interpolation,
-                    )
-
-                plan["engine"] += (
-                    f" + realesrgan ({name})"
+            with _model_lock:
+                result = realesrgan.hub.upscale(
+                    image,
+                    name,
+                    target,
                 )
 
-                return result
+            result = self._normalize_neural_output(
+                result,
+                output_width,
+                output_height,
+            )
+
+            if result is None:
+                return None
+
+            plan["engine"] += (
+                f" + realesrgan ({name})"
+            )
+
+            return result
 
         except Exception:
             log.exception(
-                "Optional neural upscaling failed. "
-                "Using standard interpolation."
+                "Neural reconstruction failed. "
+                "Using texture-preserving interpolation."
             )
 
-        plan["notes"].append(
-            "Standard upscale used."
+            plan["notes"].append(
+                "Neural reconstruction unavailable."
+            )
+
+            return None
+
+    # -----------------------------------------------------------------------
+    # Upscale and source-anchored fusion
+    # -----------------------------------------------------------------------
+
+    def _upscale(
+        self,
+        image: np.ndarray,
+        plan: dict,
+        image_type: str,
+        noise: float = 0.0,
+    ) -> np.ndarray:
+        target = int(plan["target"])
+
+        height, width = image.shape[:2]
+
+        if target <= max(height, width):
+            return image
+
+        output_width, output_height = (
+            self._output_size(
+                image,
+                target,
+            )
         )
 
-        plan["engine"] += " + bicubic"
+        output_pixels = (
+            output_width * output_height
+        )
 
-        return self._resize_exact(
+        neural = self._neural_upscale(
+            image=image,
+            target=target,
+            image_type=image_type,
+            output_width=output_width,
+            output_height=output_height,
+            plan=plan,
+        )
+
+        # Always create an independent reference from the
+        # original-resolution enhanced image.
+        reference = self._resize_exact(
             image,
             target,
         )
 
+        plan["upscaled"] = True
+
+        available_mb = self._available_memory()
+
+        # Fusion requires another uint8 output image and
+        # temporary tile buffers.
+        fusion_required_mb = (
+            output_pixels * 3
+            / (1024.0 * 1024.0)
+            + 64.0
+        )
+
+        if available_mb < fusion_required_mb:
+            log.warning(
+                "Skipping final detail fusion "
+                "because of low available memory."
+            )
+
+            plan["notes"].append(
+                "Final refinement limited by available memory."
+            )
+
+            plan["engine"] += " + lanczos"
+
+            del neural
+
+            return reference
+
+        try:
+            result = detail.fuse_upscale(
+                reference=reference,
+                neural=neural,
+                image_type=image_type,
+                noise=noise,
+            )
+
+            if neural is not None:
+                plan["engine"] += (
+                    " + source-anchored fusion"
+                )
+
+                plan["neural_detail"] = True
+
+            else:
+                plan["engine"] += (
+                    " + lanczos-detail"
+                )
+
+                plan["notes"].append(
+                    "Texture-preserving interpolation used."
+                )
+
+            return result
+
+        except (MemoryError, cv2.error):
+            log.exception(
+                "Final refinement failed. "
+                "Returning resized source reference."
+            )
+
+            plan["engine"] += " + lanczos"
+
+            plan["notes"].append(
+                "Final refinement skipped."
+            )
+
+            return reference
+
+        finally:
+            neural = None
+
     # -----------------------------------------------------------------------
-    # Main processing
+    # Main enhancement workflow
     # -----------------------------------------------------------------------
 
     def _run(
@@ -702,6 +902,11 @@ class Pipeline(Engine):
         restored = None
 
         try:
+            if mode not in MODES:
+                raise EnhanceError(
+                    f"Unknown mode: {mode}"
+                )
+
             image = ops.read_image(input_path)
 
             if image is None or image.size == 0:
@@ -711,9 +916,7 @@ class Pipeline(Engine):
 
             height, width = image.shape[:2]
 
-            pixels = width * height
-
-            if pixels > settings.MAX_IMAGE_PIXELS:
+            if width * height > settings.MAX_IMAGE_PIXELS:
                 raise EnhanceError(
                     "The uploaded image exceeds the "
                     "maximum supported pixel count."
@@ -730,9 +933,10 @@ class Pipeline(Engine):
             )
 
             log.info(
-                "Enhancement started: "
-                "mode=%s type=%s original=%dx%d "
-                "target=%d faces=%d eyes=%d noise=%.2f",
+                "Texture enhancement started: "
+                "mode=%s type=%s size=%dx%d "
+                "target=%d faces=%d eyes=%d "
+                "noise=%.2f sharpness=%.2f",
                 mode,
                 analysis.image_type,
                 width,
@@ -741,10 +945,12 @@ class Pipeline(Engine):
                 len(analysis.faces),
                 len(analysis.eyes),
                 analysis.noise,
+                analysis.sharpness,
             )
 
-            # Natural enhancement always runs at original resolution.
-            work = natural.enhance(
+            # Stage 1:
+            # Preserve and refine detail at native resolution.
+            work = detail.enhance(
                 image,
                 analysis,
                 mode=mode,
@@ -752,12 +958,16 @@ class Pipeline(Engine):
 
             if work.shape[:2] != (height, width):
                 raise EnhanceError(
-                    "Unexpected resolution change during enhancement."
+                    "Unexpected resolution change "
+                    "during detail processing."
                 )
 
-            # Release original frame before optional model work.
+            # Original-resolution information is now contained
+            # in work. Release the decoded frame.
             image = None
 
+            # Stage 2:
+            # Optional restrained facial restoration.
             if plan["face"]:
                 restored = self._restore_faces(
                     work,
@@ -768,23 +978,30 @@ class Pipeline(Engine):
                     work = restored
                     restored = None
 
+                    plan["face_restored"] = True
+
                     plan["engine"] += (
-                        " + subtle face restoration"
+                        " + protected face restoration"
                     )
 
                 elif mode == "face":
                     plan["notes"].append(
-                        "Natural facial detail retained."
+                        "Original facial texture retained."
                     )
 
+            # Stage 3:
+            # Explicit super-resolution only.
             if mode in ("4k", "8k"):
                 work = self._upscale(
-                    work,
-                    plan,
-                    analysis.image_type,
+                    image=work,
+                    plan=plan,
+                    image_type=analysis.image_type,
+                    noise=float(analysis.noise),
                 )
 
-            output_height, output_width = work.shape[:2]
+            output_height, output_width = (
+                work.shape[:2]
+            )
 
             if mode not in ("4k", "8k"):
                 if (
@@ -795,6 +1012,17 @@ class Pipeline(Engine):
                         "Original resolution could not be preserved."
                     )
 
+            if (
+                work.dtype != np.uint8
+                or work.ndim != 3
+                or work.shape[2] != 3
+            ):
+                raise EnhanceError(
+                    "Invalid enhancement output."
+                )
+
+            # Stage 4:
+            # Save using the existing image writer.
             ops.write_image(
                 output_path,
                 work,
@@ -809,7 +1037,7 @@ class Pipeline(Engine):
             )
 
             log.info(
-                "Enhancement completed: "
+                "Texture enhancement completed: "
                 "mode=%s type=%s output=%dx%d "
                 "engine=%s elapsed=%.2fs",
                 mode,
@@ -832,13 +1060,27 @@ class Pipeline(Engine):
                 extras={
                     "faces": len(analysis.faces),
                     "eyes": len(analysis.eyes),
-                    "noise": round(analysis.noise, 2),
+                    "noise": round(
+                        float(analysis.noise),
+                        2,
+                    ),
                     "original_width": width,
                     "original_height": height,
-                    "background_softened": (
-                        analysis.background is not None
-                        and mode not in ("colour", "denoise")
+                    "background_softened": False,
+                    "texture_enhanced": (
+                        mode not in ("colour", "denoise")
                     ),
+                    "neural_detail": plan[
+                        "neural_detail"
+                    ],
+                    "face_restored": plan[
+                        "face_restored"
+                    ],
+                    "upscaled": plan["upscaled"],
+                    "colour_preserved": (
+                        mode not in ("colour", "denoise")
+                    ),
+                    "pipeline_version": "3.0-texture",
                 },
             )
 
@@ -847,7 +1089,7 @@ class Pipeline(Engine):
 
         except MemoryError as exc:
             log.exception(
-                "Insufficient memory during enhancement"
+                "Insufficient memory during enhancement."
             )
 
             raise EnhanceError(
@@ -857,7 +1099,7 @@ class Pipeline(Engine):
 
         except cv2.error as exc:
             log.exception(
-                "OpenCV image processing failed"
+                "OpenCV processing failure."
             )
 
             raise EnhanceError(
@@ -867,7 +1109,7 @@ class Pipeline(Engine):
 
         except Exception as exc:
             log.exception(
-                "Unexpected image enhancement failure"
+                "Unexpected enhancement failure."
             )
 
             raise EnhanceError(
@@ -884,21 +1126,17 @@ class Pipeline(Engine):
 
 
 # ---------------------------------------------------------------------------
-# Shared engine instance
+# Shared pipeline instance
 # ---------------------------------------------------------------------------
 
 def get_engine() -> Pipeline:
-    """
-    Return the existing shared enhancement engine instance.
-    """
-
     global _engine
 
     if _engine is None:
         _engine = Pipeline()
 
         log.info(
-            "Enhancement engine ready: %s",
+            "Texture enhancement engine ready: %s",
             settings.summary(),
         )
 
