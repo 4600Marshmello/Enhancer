@@ -3,45 +3,88 @@
 
 {% block content %}
 <section class="hero">
+  <span class="pill">
+    <span class="pill-dot" aria-hidden="true"></span>
+    Local, private processing
+  </span>
   <h1>Restore real detail.</h1>
-  <p>Send a photo — Auto detects the image type and runs the matching pipeline on this server.</p>
+  <p class="hero-sub">Upload a photo. Auto detects the image type and runs the matching pipeline on this server.</p>
 </section>
 
 {% if auth_failed %}
-<div class="alert">Telegram login failed. Please try again.</div>
+<div class="alert" role="alert">Telegram login failed. Please try again.</div>
 {% elif auth_ok %}
-<div class="alert ok">Logged in — your website usage now counts toward the bot limit.</div>
+<div class="alert ok" role="status">Logged in — your website usage now counts toward the bot limit.</div>
 {% endif %}
 
-<form id="upload-form" class="card" novalidate>
-  <div id="drop" class="drop">
+<form id="upload-form" class="card upload-card" data-max-mb="{{ max_image_mb }}" novalidate>
+  <div id="drop" class="drop" tabindex="0" role="button" aria-label="Upload an image: drag and drop or browse files">
     <input id="file" name="file" type="file" accept="image/*" hidden>
-    <div class="drop-inner">
+
+    <div id="drop-empty" class="drop-inner">
+      <span class="drop-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 16V4"/>
+          <path d="M7 9l5-5 5 5"/>
+          <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+        </svg>
+      </span>
       <p class="drop-title">Drag &amp; drop an image here</p>
       <p class="drop-sub">
         or <button type="button" id="browse" class="link">browse files</button>
-        · max {{ max_image_mb }} MB
+        · PNG, JPG, WEBP, BMP, TIFF · max {{ max_image_mb }} MB
       </p>
     </div>
-    <img id="preview" class="preview" alt="Selected image preview" hidden>
+
+    <div id="selected" class="selected" hidden>
+      <div class="preview-wrap">
+        <img id="preview" class="preview" alt="Selected image preview">
+      </div>
+      <div class="selected-info">
+        <p id="file-name" class="file-name"></p>
+        <p id="file-meta" class="file-meta"></p>
+        <div class="selected-actions">
+          <button type="button" id="replace" class="chip-btn">Choose another</button>
+          <button type="button" id="clear" class="chip-btn danger">Remove</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <fieldset class="modes">
-    <legend>Mode</legend>
-    {% for m in modes %}
-    <label class="mode">
-      <input type="radio" name="mode" value="{{ m }}" {% if loop.first %}checked{% endif %}>
-      <span>{{ labels[m] }}</span>
-    </label>
-    {% endfor %}
+    <legend>Enhancement mode</legend>
+    <div class="mode-grid">
+      {% for m in modes %}
+      <label class="mode">
+        <input type="radio" name="mode" value="{{ m }}" {% if loop.first %}checked{% endif %}>
+        <span class="mode-card">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span class="mode-name">{{ labels[m] }}</span>
+          <span class="mode-desc" data-mode-desc="{{ m }}"></span>
+        </span>
+      </label>
+      {% endfor %}
+    </div>
   </fieldset>
-  <p class="mode-hint">Auto detects portrait, jewellery, old photo, compressed JPEG,
+  <p class="mode-hint" id="mode-hint">Auto detects portrait, jewellery, old photo, compressed JPEG,
     low light, landscape, text or anime and picks the best pipeline.</p>
 
   <button id="submit" class="btn" type="submit" disabled>Enhance image</button>
-  <div id="progress" class="progress" hidden><div class="bar" id="bar"></div></div>
-  <p class="note">Remaining today: <b>{{ daily_limit }}</b>{% if not user %} · <span class="muted">anonymous session</span>{% endif %}</p>
-  <p id="error" class="alert" hidden></p>
+
+  <div id="progress" class="progress" hidden>
+    <div class="progress-head">
+      <span id="progress-label">Uploading image</span>
+      <span id="progress-pct">0%</span>
+    </div>
+    <div class="track"><div class="bar" id="bar"></div></div>
+  </div>
+
+  <p id="error" class="alert" role="alert" hidden></p>
+
+  <div class="quota">
+    <span class="quota-badge">Remaining today: <b>{{ daily_limit }}</b></span>
+    {% if not user %}<span class="muted small">anonymous session</span>{% endif %}
+  </div>
 </form>
 
 <section class="tg">
