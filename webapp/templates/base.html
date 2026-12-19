@@ -3,21 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0b1020">
+  <meta name="theme-color" content="#070b14">
+  <meta name="color-scheme" content="dark">
   <title>{% block title %}Image Enhancer{% endblock %}</title>
   <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
   <header class="topbar">
-    <a class="brand" href="/">Image Enhancer</a>
-    <nav class="topnav">
-      {% if user %}
-        <span class="who">{{ user.first_name }}</span>
-        <a href="/auth/logout">Log out</a>
-      {% elif bot_username %}
-        <a href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">Telegram bot</a>
-      {% endif %}
-    </nav>
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l1.9 4.9L19 9.8l-5.1 1.9L12 16.6l-1.9-4.9L5 9.8l5.1-1.9L12 3z"/>
+            <path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/>
+          </svg>
+        </span>
+        <span class="brand-text">Image Enhancer</span>
+      </a>
+      <nav class="topnav">
+        {% if user %}
+          <span class="who">{{ user.first_name }}</span>
+          <a class="nav-btn" href="/auth/logout">Log out</a>
+        {% elif bot_username %}
+          <a class="nav-btn" href="https://t.me/{{ bot_username }}" target="_blank" rel="noopener">Telegram bot</a>
+        {% endif %}
+      </nav>
+    </div>
   </header>
 
   <main class="wrap">
@@ -25,7 +38,10 @@
   </main>
 
   <footer class="foot">
-    <p>Free limit: {{ daily_limit }} images per day · Max upload: {{ max_image_mb }} MB</p>
+    <div class="foot-inner">
+      <p>Free limit: {{ daily_limit }} images per day · Max upload: {{ max_image_mb }} MB</p>
+      <p class="muted small">All processing runs locally. Your images are deleted after a short time.</p>
+    </div>
   </footer>
 
   <script src="/static/js/app.js" defer></script>
